@@ -235,6 +235,12 @@ python3 scripts/verify_remote.py && pass "remote verification" || bad "remote ve
 python3 scripts/marker.py && pass "completion marker written" || bad "marker failed"
 
 echo "== negative cases"
+# A CSV whose columns were renamed must be refused, not silently half-read.
+printf 'sha,size,src,key\nabc,1,db,\n' > /tmp/bad_inventory.csv
+expect_fail "inventory refuses a CSV with unexpected columns" python3 scripts/inventory.py /tmp/bad_inventory.csv /tmp/bad_expected.json
+# An unknown source must fail closed rather than guess.
+printf 'sha256,byte_size,source,object_key\nabc,1,elsewhere,\n' > /tmp/bad_source.csv
+expect_fail "inventory refuses an unknown source" python3 scripts/inventory.py /tmp/bad_source.csv /tmp/bad_expected2.json
 # SIMULATED: a stub aws returns a real S3 403 body, because moto does not produce
 # one. The parsing rule is real; the response is manufactured.
 mkdir -p /tmp/stubbin
