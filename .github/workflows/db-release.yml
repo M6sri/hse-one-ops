@@ -1,0 +1,132 @@
+# hse-one-ops/.github/workflows/db-release.yml
+# MANUAL, APPROVAL-GATED DATABASE RELEASE.
+#
+# This is the twin of the backup workflow: the connection string never leaves the
+# `db-release` environment, which is restricted to the owner as required reviewer.
+# It exists because the agent's shell cannot be handed a secret, so the operator
+# (the owner) is the one who supplies DATABASE_URL and approves each run.
+#
+# Rules kept by this file:
+#   * workflow_dispatch only. Nothing here runs on a push.
+#   * The connection string is an environment secret, read into PG* variables in
+#     the shell and never placed in argv, never echoed, never printed.
+#   * journal-read is read-only by construction: it runs one SELECT.
+#   * migrate runs the app's official CLI at a pinned SHA with
+#     HSE_ALLOW_MANAGED_MIGRATION=1. No seed, no setup, no manual journal edit.
+#   * The target label must be typed twice. A mismatch stops before any connection.
+name: db-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Target label, e.g. upgrade-rehearsal-20261230 or hse-one-production'
+        required: true
+        type: string
+      confirm:
+        description: 'Type the same target label again to confirm'
+        required: true
+        type: string
+      mode:
+        description: 'journal-read (read-only) or migrate (writes the journal)'
+        required: true
+        default: 'journal-read'
+        type: choice
+        options:
+          - journal-read
+          - migrate
+      sha:
+        description: 'App commit SHA to run (full 40 hex)'
+        required: true
+        default: 'fc2c1ba591cbdfc6e6784fbd3bcb0fc664de51ff'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: db-release-${{ inputs.target }}
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: '20'
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    environment: db-release
+    timeout-minutes: 30
+
+    steps:
+      - name: guard - explicit confirmation and a pinned SHA
+        env:
+          TARGET: ${{ inputs.target }}
+          CONFIRM: ${{ inputs.confirm }}
+          MODE: ${{ inputs.mode }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          [ -n "${TARGET:-}" ] || { echo "::error::target is empty"; exit 1; }
+          [ "${TARGET}" = "${CONFIRM:-}" ] || { echo "::error::confirmation does not match the target label"; exit 1; }
+          printf '%s' "${SHA}" | grep -Eq '^[0-9a-f]{40}$' || { echo "::error::sha must be a full 40-character commit SHA"; exit 1; }
+          case "${MODE}" in journal-read|migrate) ;; *) echo "::error::unknown mode"; exit 1;; esac
+          echo "target=${TARGET} mode=${MODE} sha=${SHA}"
+
+      - name: checkout - the app at the pinned SHA
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          repository: M6sri/hse-one
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends postgresql-client-16 >/dev/null
+          psql --version
+          node --version || true
+
+      - name: database connection from the environment secret, never in argv
+        run: |
+          set -euo pipefail
+          [ -n "${DATABASE_URL:-}" ] || { echo "::error::the db-release environment has no DATABASE_URL"; exit 1; }
+          eval "$(node -e '
+            const u = new URL(process.env.DATABASE_URL);
+            const q = [];
+            q.push("export PGHOST=" + JSON.stringify(u.hostname));
+            q.push("export PGPORT=" + JSON.stringify(u.port || "5432"));
+            q.push("export PGUSER=" + JSON.stringify(decodeURIComponent(u.username)));
+            q.push("export PGDATABASE=" + JSON.stringify(u.pathname.replace(/^\//, "")));
+            console.log(q.join("\n"));
+          ')"
+          printf 'PGPASSWORD=%s\n' "$(node -e 'process.stdout.write(decodeURIComponent(new URL(process.env.DATABASE_URL).password))')" >> "$GITHUB_ENV"
+          echo "PGSSLMODE=require" >> "$GITHUB_ENV"
+          echo "PGAPPNAME=hse-one-db-release" >> "$GITHUB_ENV"
+          echo "connection variables set for host ${PGHOST}, database ${PGDATABASE} (values not printed)"
+
+      - name: journal - read only, count and digest
+        run: |
+          set -euo pipefail
+          psql -X -A -t -v ON_ERROR_STOP=1 -c \
+            "SELECT count(*)::text || ' ' || md5(string_agg(created_at::text || chr(58) || hash, chr(10) ORDER BY created_at)) FROM drizzle.__drizzle_migrations;" \
+            | sed 's/^/journal count_and_digest: /'
+          echo "expected: 20 rows -> 0d98f5d7160fe4ecb2bee13f5b88266c ; 28 rows -> 5a805297d2e8e188150e334bf4a0fd7c"
+
+      - name: migrate - official CLI at the pinned SHA
+        if: ${{ inputs.mode == 'migrate' }}
+        env:
+          HSE_ALLOW_MANAGED_MIGRATION: '1'
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run db:migrate
+
+      - name: journal - read again after the run
+        if: always()
+        run: |
+          set -euo pipefail
+          psql -X -A -t -v ON_ERROR_STOP=1 -c \
+            "SELECT count(*)::text || ' ' || md5(string_agg(created_at::text || chr(58) || hash, chr(10) ORDER BY created_at)) FROM drizzle.__drizzle_migrations;" \
+            | sed 's/^/journal count_and_digest_after: /'
