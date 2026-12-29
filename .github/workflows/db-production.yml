@@ -14,7 +14,7 @@ on:
       mode:
         description: 'journal (read only) or migrate'
         required: true
-        default: 'migrate'
+        default: 'journal'
         type: choice
         options: [journal, migrate]
 
@@ -26,7 +26,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  rehearsal:
+  production:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     environment: db-production
     timeout-minutes: 30
