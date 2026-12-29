@@ -12,10 +12,23 @@ import csv, json, sys
 def main():
     src, dst = sys.argv[1], sys.argv[2]
     entries, sha_keys = {}, {}
+    KNOWN = {"db", "s3", "logo"}
     with open(src, newline="") as fh:
-        for n, r in enumerate(csv.DictReader(fh), start=2):
+        reader = csv.DictReader(fh)
+        # The column names are part of the contract between the SQL and this file.
+        # A renamed or unaliased column silently produced empty sources once
+        # already, so the header is checked before a single row is read.
+        need = {"sha256", "byte_size", "source", "object_key"}
+        missing_cols = need - set(reader.fieldnames or [])
+        if missing_cols:
+            print(f"::error::the inventory CSV is missing columns: {sorted(missing_cols)}")
+            sys.exit(1)
+        for n, r in enumerate(reader, start=2):
             sha = (r.get("sha256") or "").strip()
             source = (r.get("source") or "").strip()
+            if source not in KNOWN:
+                print(f"::error::row {n} has an unknown source '{source}'; refusing to guess where the bytes live")
+                sys.exit(1)
             raw_key = (r.get("object_key") or "").strip()
             if not sha:
                 print(f"::error::row {n} has no sha256; refusing to guess"); sys.exit(1)
@@ -23,6 +36,11 @@ def main():
                 print(f"::error::row {n} is an object-store row with no object_key"); sys.exit(1)
             key = raw_key or f"blobs/{sha[:2]}/{sha}"
             size = int(r["byte_size"]) if r.get("byte_size") not in ("", None) else None
+            # A zero-byte object is a real object: its size is 0, its hash is the
+            # hash of empty bytes, and it still needs a source and a key. It is not
+            # the same thing as a missing object.
+            if size is not None and size < 0:
+                print(f"::error::row {n} has a negative byte_size"); sys.exit(1)
             e = entries.get(key)
             if e:
                 if e["sha256"] != sha:
