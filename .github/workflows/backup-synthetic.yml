@@ -1,0 +1,222 @@
+# hse-one-ops/.github/workflows/backup-synthetic.yml
+# SYNTHETIC PIPELINE TEST ONLY.
+# - Contains no `${{ secrets }}` reference at all; it cannot hold a production credential.
+# - Never touches a production database and gives no coverage of B2 object storage.
+# - Runs against a throwaway PostgreSQL created inside the job, then destroys it.
+name: backup-pipeline-synthetic
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type synthetic-only to run'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  PG_IMAGE: postgres@sha256:2c70671424b21cc706545c364bc96d12ea1526d6080e29abf7e25b50b28ba97b   # postgres:16.6 amd64
+  AGE_PKG: '1.1.1-1ubuntu0.24.04.3'   # exact noble package version; bump deliberately
+  AGE_MAJOR: '1.1.1'
+  CLIENT_MAJOR: '16'
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-24.04
+    environment: backup-test          # protected: required reviewer = owner, default branch only
+    timeout-minutes: 25
+
+    services:
+      pg:
+        image: postgres@sha256:2c70671424b21cc706545c364bc96d12ea1526d6080e29abf7e25b50b28ba97b
+        env:
+          POSTGRES_PASSWORD: synthetic_only
+          POSTGRES_DB: synthetic
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready --health-interval 5s
+          --health-timeout 5s --health-retries 30
+
+    steps:
+      # ---------- guards ----------
+      - name: guard - explicit confirmation
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          if [ "${CONFIRM:-}" != "synthetic-only" ]; then
+            echo "::error::confirmation input missing or wrong"; exit 1
+          fi
+          echo "confirmation ok"
+
+      - name: guard - no production-like variables in the job environment
+        run: |
+          set -euo pipefail
+          # Scope, stated honestly: this only sees variables that are present in this job's
+          # environment. Environment secrets the workflow never references are not injected
+          # at all, so this step cannot detect them and does not claim to. It catches a
+          # credential wired in by mistake; it is not a guarantee.
+          bad=""
+          for v in DATABASE_URL PROD_DATABASE_URL PRODUCTION_DATABASE_URL PGURL \
+                   B2_APPLICATION_KEY B2_KEY_ID B2_ENDPOINT B2_BUCKET; do
+            if printenv "$v" >/dev/null 2>&1; then bad="$bad $v"; fi
+          done
+          if [ -n "$bad" ]; then
+            echo "::error::production-like variables present:$bad - refusing to run"; exit 1
+          fi
+          echo "no production-like variables present in this job"
+
+      - name: tools - pinned versions, client major must match server
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends "age=${AGE_PKG}" >/dev/null
+          age --version | grep -qx "${AGE_MAJOR}" || { echo "::error::unexpected age version"; exit 1; }
+          pg_dump --version | grep -Eq "pg_dump \(PostgreSQL\) ${CLIENT_MAJOR}\." \
+            || { echo "::error::pg_dump major does not match server major ${CLIENT_MAJOR}"; exit 1; }
+          pg_dump --version; jq --version
+
+      - name: workspace - private temp dir and ephemeral key
+        run: |
+          set -euo pipefail
+          TMP="$(mktemp -d "${RUNNER_TEMP}/backup.XXXXXXXX")"; chmod 700 "$TMP"
+          echo "TMPDIR_BACKUP=$TMP" >> "$GITHUB_ENV"
+          age-keygen -o "$TMP/identity.txt" 2>/dev/null
+          age-keygen -y "$TMP/identity.txt" > "$TMP/recipient.txt"
+          echo "ephemeral identity created for this run only"
+
+      # ---------- synthetic data ----------
+      - name: seed - synthetic rows, blob, journal, keys, sequence
+        env:
+          PGPASSWORD: synthetic_only
+        run: |
+          set -euo pipefail
+          psql -h localhost -U postgres -d synthetic -v ON_ERROR_STOP=1 -q <<'SQL'
+          CREATE TABLE public.demo_records (
+            id serial PRIMARY KEY,
+            label text NOT NULL,
+            amount numeric(12,2) NOT NULL,
+            created_at timestamptz NOT NULL DEFAULT now()
+          );
+          INSERT INTO public.demo_records (label, amount)
+            SELECT 'synthetic-'||g, (g*1.25)::numeric(12,2) FROM generate_series(1,500) g;
+          CREATE TABLE public.demo_blobs (
+            id serial PRIMARY KEY,
+            record_id integer NOT NULL REFERENCES public.demo_records(id),
+            body bytea NOT NULL
+          );
+          INSERT INTO public.demo_blobs (record_id, body)
+            SELECT id, decode(md5(id::text),'hex') FROM public.demo_records WHERE id % 10 = 0;
+          CREATE SCHEMA drizzle;
+          CREATE TABLE drizzle.__drizzle_migrations (
+            id serial PRIMARY KEY, hash text NOT NULL, created_at bigint NOT NULL
+          );
+          INSERT INTO drizzle.__drizzle_migrations (hash, created_at) VALUES
+            ('synthetic0001', 1798249668039), ('synthetic0002', 1798296542105);
+          SQL
+          echo "seeded synthetic dataset"
+
+      # ---------- dump -> encrypt, no plaintext dump ever on disk ----------
+      - name: dump and encrypt
+        env:
+          PGPASSWORD: synthetic_only
+        run: |
+          set -euo pipefail
+          set +x
+          TMP="$TMPDIR_BACKUP"
+          ts="$(date -u +%Y%m%dT%H%M%SZ)"; echo "$ts" > "$TMP/ts"
+          # pipefail aborts the whole pipeline if pg_dump fails; plaintext never lands on disk
+          pg_dump -h localhost -U postgres -d synthetic -Fc --no-owner --no-privileges \
+            | age -r "$(cat "$TMP/recipient.txt")" -o "$TMP/backup-$ts.dump.age" \
+            || { echo "::error::dump/encrypt pipeline failed"; exit 1; }
+          sha="$(sha256sum "$TMP/backup-$ts.dump.age" | awk '{print $1}')"
+          size="$(stat -c%s "$TMP/backup-$ts.dump.age")"
+          jq -n --arg ts "$ts" --arg sha "$sha" --argjson bytes "$size" \
+                --arg commit "$GITHUB_SHA" \
+                --arg server "$(psql -h localhost -U postgres -d synthetic -tAc 'show server_version')" \
+            '{created:$ts, sha256:$sha, bytes:$bytes, commit:$commit, server:$server,
+              scope:"synthetic only - not a production backup, no B2 coverage"}' > "$TMP/manifest.json"
+          jq . "$TMP/manifest.json"
+
+      # ---------- restore into a separate database ----------
+      - name: restore into isolated database
+        env:
+          PGPASSWORD: synthetic_only
+        run: |
+          set -euo pipefail
+          TMP="$TMPDIR_BACKUP"; ts="$(cat "$TMP/ts")"
+          psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -q -c 'CREATE DATABASE restored;'
+          age -d -i "$TMP/identity.txt" "$TMP/backup-$ts.dump.age" \
+            | pg_restore -h localhost -U postgres -d restored --no-owner --no-privileges \
+                --exit-on-error --single-transaction \
+            || { echo "::error::restore failed"; exit 1; }
+          echo "restore completed"
+
+      # ---------- verification ----------
+      - name: verify integrity - digest, counts, keys, sequence, schema
+        env:
+          PGPASSWORD: synthetic_only
+        run: |
+          set -euo pipefail
+          digest() {
+            psql -h localhost -U postgres -d "$1" -tAc "
+              SELECT md5(
+                coalesce((SELECT string_agg(t::text,'|' ORDER BY id) FROM public.demo_records t),'') || '#' ||
+                coalesce((SELECT string_agg(encode(body,'hex'),'' ORDER BY id) FROM public.demo_blobs),'') || '#' ||
+                coalesce((SELECT string_agg(hash||':'||created_at,'|' ORDER BY created_at)
+                          FROM drizzle.__drizzle_migrations),'') || '#' ||
+                (SELECT last_value::text FROM public.demo_records_id_seq) || '#' ||
+                (SELECT count(*)::text FROM pg_constraint c JOIN pg_namespace n ON n.oid=c.connamespace
+                   WHERE n.nspname='public' AND c.contype IN ('p','f'))
+              );"
+          }
+          a="$(digest synthetic)"; b="$(digest restored)"
+          echo "content digest source=$a restored=$b"
+          test "$a" = "$b" || { echo "::error::content digest mismatch"; exit 1; }
+          for t in public.demo_records public.demo_blobs drizzle.__drizzle_migrations; do
+            x="$(psql -h localhost -U postgres -d synthetic -tAc "select count(*) from $t")"
+            y="$(psql -h localhost -U postgres -d restored  -tAc "select count(*) from $t")"
+            echo "$t source=$x restored=$y"
+            test "$x" = "$y" || { echo "::error::count mismatch on $t"; exit 1; }
+          done
+          s1="$(pg_dump -h localhost -U postgres -d synthetic --schema-only --no-owner --no-privileges | sha256sum)"
+          s2="$(pg_dump -h localhost -U postgres -d restored  --schema-only --no-owner --no-privileges | sha256sum)"
+          echo "schema digest source=${s1%% *} restored=${s2%% *}"
+          test "$s1" = "$s2" || { echo "::error::schema digest mismatch"; exit 1; }
+          echo "integrity verified"
+
+      # ---------- mandatory negative cases ----------
+      - name: negative - wrong key fails closed with no plaintext
+        run: |
+          set -euo pipefail
+          TMP="$TMPDIR_BACKUP"; ts="$(cat "$TMP/ts")"
+          age-keygen -o "$TMP/wrong.txt" 2>/dev/null
+          if age -d -i "$TMP/wrong.txt" -o "$TMP/plain.out" "$TMP/backup-$ts.dump.age" 2>/dev/null; then
+            echo "::error::decryption with the wrong key unexpectedly succeeded"; exit 1
+          fi
+          if [ -s "$TMP/plain.out" ]; then echo "::error::wrong-key attempt produced output"; exit 1; fi
+          echo "wrong-key case failed closed with no output"
+
+      - name: negative - truncated ciphertext fails closed with no plaintext
+        run: |
+          set -euo pipefail
+          TMP="$TMPDIR_BACKUP"; ts="$(cat "$TMP/ts")"
+          head -c 512 "$TMP/backup-$ts.dump.age" > "$TMP/truncated.age"
+          if age -d -i "$TMP/identity.txt" -o "$TMP/plain2.out" "$TMP/truncated.age" 2>/dev/null; then
+            echo "::error::truncated ciphertext unexpectedly decrypted"; exit 1
+          fi
+          if [ -s "$TMP/plain2.out" ]; then echo "::error::truncated attempt produced output"; exit 1; fi
+          echo "truncated-ciphertext case failed closed with no output"
+
+      # ---------- cleanup, always ----------
+      - name: cleanup
+        if: always()
+        run: |
+          set -uo pipefail
+          if [ -n "${TMPDIR_BACKUP:-}" ] && [ -d "$TMPDIR_BACKUP" ]; then
+            rm -rf "$TMPDIR_BACKUP"
+            echo "temp dir removed"
+          fi
+          echo "no artifacts uploaded; no secrets referenced; containers destroyed with the job"
