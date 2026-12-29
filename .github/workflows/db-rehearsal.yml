@@ -27,6 +27,7 @@ concurrency:
 
 jobs:
   rehearsal:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     environment: db-rehearsal
     timeout-minutes: 30
