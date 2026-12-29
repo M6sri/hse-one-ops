@@ -177,7 +177,7 @@ echo "date" > "$TMPDIR_BACKUP/ts"; date -u +%Y%m%dT%H%M%SZ > "$TMPDIR_BACKUP/ts"
 pg_dump --snapshot="$SNAP" -Fc --no-owner --no-privileges | age -r "$AGE_RECIPIENT" -o "$TMPDIR_BACKUP/database.dump.age" \
   && pass "dump encrypted in the pipe" || bad "dump failed"
 sha256sum "$TMPDIR_BACKUP/database.dump.age" | awk '{print $1}' > "$TMPDIR_BACKUP/database.dump.sha256"
-norm_schema() { grep -vE '^\\(un)?restrict '; }
+. scripts/lib/schema_norm.sh
 pg_dump --snapshot="$SNAP" --schema-only --no-owner --no-privileges | norm_schema > "$TMPDIR_BACKUP/schema.source.sql" || { bad "schema dump/normalisation failed"; exit 1; }
 sha256sum "$TMPDIR_BACKUP/schema.source.sql" | awk '{print $1}' > "$TMPDIR_BACKUP/schema.sha256"
 python3 scripts/snapshot_facts.py --snapshot "$SNAP" --out "$TMPDIR_BACKUP/counts.tsv" && pass "snapshot facts" || bad "snapshot facts failed"
@@ -289,6 +289,18 @@ sys.exit(0 if not missing else 1)
 PY
 [ $? -eq 0 ] || FAILED=1
 
+echo "== schema diff when the restore refuses (synthetic fixture only)"
+if [ -s "$TMPDIR_BACKUP/schema.source.sql" ]; then
+  PGPASSWORD="$ADMIN_PASS" pg_dump -h 127.0.0.1 -U postgres -d restore_db --schema-only --no-owner --no-privileges 2>/dev/null \
+    | norm_schema > "$TMPDIR_BACKUP/schema.restored.sql" || true
+  if [ -s "$TMPDIR_BACKUP/schema.restored.sql" ] && ! cmp -s "$TMPDIR_BACKUP/schema.source.sql" "$TMPDIR_BACKUP/schema.restored.sql"; then
+    echo "SCHEMA DIFF (synthetic only, first 25 lines):"
+    diff "$TMPDIR_BACKUP/schema.source.sql" "$TMPDIR_BACKUP/schema.restored.sql" | head -25
+  else
+    echo "no schema diff to show"
+  fi
+fi
+
 echo "== a prefix without _COMPLETE is not a backup"
 env PGUSER="$ADMIN_USER" PGPASSWORD="$ADMIN_PASS" psql -X -q -v ON_ERROR_STOP=1 -d postgres -c "DROP DATABASE IF EXISTS restore_db;" -c "CREATE DATABASE restore_db;"
 python3 -c "import json,sys;m=json.load(open(sys.argv[1]));m['complete']=False;json.dump(m,open(sys.argv[2],'w'))" "$TMPDIR_BACKUP/_COMPLETE" "$TMPDIR_BACKUP/_COMPLETE.tampered"
@@ -311,3 +323,4 @@ kill "$(cat "$TMPDIR_BACKUP/snapshot.pid")" 2>/dev/null || true
 echo
 if [ "$FAILED" = "0" ]; then echo "FIXTURE RESULT: ALL PASS"; else echo "FIXTURE RESULT: FAILURES PRESENT"; fi
 exit "$FAILED"
+
