@@ -117,6 +117,7 @@ export TMPDIR_BACKUP="$(mktemp -d)"; chmod 700 "$TMPDIR_BACKUP"
 umask 077
 age-keygen -o "$TMPDIR_BACKUP/id.txt" 2>/dev/null
 export AGE_RECIPIENT="$(age-keygen -y "$TMPDIR_BACKUP/id.txt")"
+date -u +%Y%m%dT%H%M%SZ > "$TMPDIR_BACKUP/ts"
 
 psql -X -Atq -v ON_ERROR_STOP=1 > "$TMPDIR_BACKUP/snapshot.out" 2>"$TMPDIR_BACKUP/snapshot.err" <<'SQL' &
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
