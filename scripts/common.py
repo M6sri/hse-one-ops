@@ -63,6 +63,12 @@ def head(bucket, key, role):
         return "absent"
     fail(f"HEAD failed with {code or 'no parseable S3 error code'}; refusing to treat it as absent")
 
+# S3 answers a conditional write in exactly one of these ways. Anything else is
+# a failure, never a capability answer.
+COND_REFUSED = {"PreconditionFailed", "ConditionalRequestConflict", "412"}
+COND_UNSUPPORTED = {"NotImplemented", "InvalidRequest", "MethodNotAllowed",
+                    "501", "400", "XAmzIfNoneMatchNotSupported"}
+
 def put(local, bucket, key, role, conditional=True):
     """Upload, refusing to replace anything. Returns (sha256, status)."""
     import hashlib
@@ -71,16 +77,13 @@ def put(local, bucket, key, role, conditional=True):
         args += ["--if-none-match", "*"]
     r = aws(args, role)
     if r.returncode != 0:
-        err = (r.stderr or "").lower()
-        # A refused conditional write is a capability answer, not an error: report
-        # it so the caller stops claiming the store enforces anything. An access
-        # denial is NOT that - it stays a hard failure.
-        access_denied = ("accessdenied" in err) or ("(403)" in err)
-        if conditional and not access_denied and any(
-                t in err for t in ("if-none-match", "unknown parameter", "invalid",
-                                   "notimplemented", "501", "not supported", "precondition")):
-            return None, "unsupported"
-        fail("upload refused by the store")
+        m = AWS_ERR.search(r.stderr or "")
+        code = m.group(1) if m else None
+        if conditional and code in COND_REFUSED:
+            return None, "refused"          # the store enforced the condition
+        if conditional and code in COND_UNSUPPORTED:
+            return None, "unsupported"      # the store cannot express the condition
+        fail(f"upload failed with S3 code {code or 'unparseable'}")
     h = hashlib.sha256()
     with open(local, "rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
