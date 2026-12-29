@@ -134,6 +134,10 @@ echo $! > "$TMPDIR_BACKUP/snapshot.pid"
 trap 'kill "$(cat "$TMPDIR_BACKUP/snapshot.pid" 2>/dev/null)" 2>/dev/null || true' EXIT
 for i in $(seq 1 30); do [ -s "$TMPDIR_BACKUP/snapshot.out" ] && break; sleep 1; done
 export SNAP="$(head -n1 "$TMPDIR_BACKUP/snapshot.out" | tr -d '[:space:]')"
+# Diagnose the store's conditional-write support once, printing only the S3 code.
+printf 'probe' > /tmp/probe.txt
+code="$(aws --endpoint-url http://127.0.0.1:9000 s3api put-object --bucket dst --key diag/probe --body /tmp/probe.txt --if-none-match '*' 2>&1 | sed -n 's/.*An error occurred (\([A-Za-z0-9_.]*\)).*/\1/p' | head -1)"
+echo "conditional PUT diagnostic: ${code:-accepted-with-no-error-code} (S3 code only, no stderr)"
 [ -n "$SNAP" ] && pass "snapshot exported ($SNAP)" || { bad "snapshot export failed"; exit 1; }
 
 cat > "$TMPDIR_BACKUP/inventory.sql" <<'SQL'
@@ -153,19 +157,20 @@ SQL
 psql -X -q -v ON_ERROR_STOP=1 -v snap="$SNAP" -f "$TMPDIR_BACKUP/inventory.sql" > "$TMPDIR_BACKUP/inventory.csv"
 python3 scripts/inventory.py "$TMPDIR_BACKUP/inventory.csv" "$TMPDIR_BACKUP/expected.json" \
   && pass "inventory built" || bad "inventory failed"
-python3 - <<'PY'
-import json, os
-doc = json.load(open(os.path.join(os.environ["TMPDIR_BACKUP"], "expected.json")))
-keys = sorted(o["object_key"] for o in doc["objects"])
-want = {"blobs/%s/%s" % (s[:2], s) for s in doc["sha_keys"]} | {"legacy/lib/one", "legacy/lib/two"}
-missing = want - set(keys)
-print("PASS  legacy keys sharing one hash are kept as separate entries" if not missing
-      else f"FAIL  lost object keys: {sorted(missing)}")
-raise SystemExit(0 if not missing else 1)
-PY
+python3 - "$TMPDIR_BACKUP/expected.json" "$A_SHA" "$L_SHA" <<'PYINV'
+import json, sys
+doc = json.load(open(sys.argv[1])); a_sha, l_sha = sys.argv[2], sys.argv[3]
+keys = {o["object_key"] for o in doc["objects"]}
+want = {f"blobs/{a_sha[:2]}/{a_sha}", f"blobs/{l_sha[:2]}/{l_sha}", "legacy/lib/one", "legacy/lib/two"}
+missing, extra = want - keys, keys - want
+print("PASS  every expected key is present, including both legacy keys sharing one hash"
+      if not missing and not extra else f"FAIL  missing {sorted(missing)} extra {sorted(extra)}")
+sys.exit(0 if not missing and not extra else 1)
+PYINV
 [ $? -eq 0 ] || FAILED=1
 
 python3 scripts/verify_objects.py --expected "$TMPDIR_BACKUP/expected.json" && pass "verify_objects" || bad "verify_objects failed"
+[ "$FAILED" = "0" ] || { echo "FIXTURE RESULT: FAILURES PRESENT (stopped before the negatives: a negative case needs a valid backup first)"; exit 1; }
 
 export PREFIX="runs/$(date -u +%Y%m%dT%H%M%SZ)-fixture-1-$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 echo "date" > "$TMPDIR_BACKUP/ts"; date -u +%Y%m%dT%H%M%SZ > "$TMPDIR_BACKUP/ts"
@@ -175,7 +180,13 @@ sha256sum "$TMPDIR_BACKUP/database.dump.age" | awk '{print $1}' > "$TMPDIR_BACKU
 grep -vE '^\(un)?restrict ' <(pg_dump --snapshot="$SNAP" --schema-only --no-owner --no-privileges) | sha256sum | awk '{print $1}' > "$TMPDIR_BACKUP/schema.sha256"
 python3 scripts/snapshot_facts.py --snapshot "$SNAP" --out "$TMPDIR_BACKUP/counts.tsv" && pass "snapshot facts" || bad "snapshot facts failed"
 
-python3 scripts/upload_objects.py --expected "$TMPDIR_BACKUP/expected.json" && pass "upload_objects" || bad "upload failed"
+if python3 scripts/upload_objects.py --expected "$TMPDIR_BACKUP/expected.json"; then
+  pass "upload_objects"
+else
+  bad "upload failed"
+  echo "FIXTURE RESULT: FAILURES PRESENT (stopped: no valid backup to test negatives against)"
+  exit 1
+fi
 python3 scripts/manifest.py || bad "manifest failed"
 python3 - "$TMPDIR_BACKUP/manifest.json" <<'PYLABEL'
 import json, sys
@@ -211,17 +222,37 @@ expect_fail "SIMULATED: a real S3 403 body is not treated as absence" env PATH="
   "import sys; sys.path.insert(0,'scripts'); import common as c; c.head('dst','runs/x','destination'); print('unexpected')"
 expect_fail "HEAD network error is not treated as absence" env B2_ENDPOINT=http://127.0.0.1:9 python3 -c \
   "import sys; sys.path.insert(0,'scripts'); import common as c; c.head('dst','runs/x','destination'); print('unexpected')"
-printf 'x' > /tmp/dup.bin
-python3 -c "import sys; sys.path.insert(0,'scripts'); import common as c; print(c.put('/tmp/dup.bin','dst','$PREFIX/dup.txt','destination')[1])" >/dev/null
-expect_fail "conditional create refuses to replace an existing object" python3 -c \
-  "import sys; sys.path.insert(0,'scripts'); import common as c; print(c.put('/tmp/dup.bin','dst','$PREFIX/dup.txt','destination')[1])"
+# Overwrite case, in the only order that means anything: prove the first insert,
+# then attempt a different second write and check what the store actually did.
+printf 'first-content' > /tmp/dup.bin
+printf 'second-content' > /tmp/dup2.bin
+first="$(python3 -c "import sys; sys.path.insert(0,'scripts'); import common as c; print(c.put('/tmp/dup.bin','dst','$PREFIX/dup.txt','destination')[1])")"
+if [ "$first" = "ok" ]; then
+  pass "first insert into a fresh key succeeded"
+else
+  bad "first insert did not succeed, so the overwrite case cannot be judged"
+fi
+second="$(python3 -c "import sys; sys.path.insert(0,'scripts'); import common as c; print(c.put('/tmp/dup2.bin','dst','$PREFIX/dup.txt','destination')[1])")"
+aws --endpoint-url http://127.0.0.1:9000 s3 cp "s3://dst/$PREFIX/dup.txt" /tmp/after.txt >/dev/null 2>&1
+if cmp -s /tmp/dup.bin /tmp/after.txt; then
+  pass "second write left the original content intact (store refused or ignored it; result: $second)"
+elif cmp -s /tmp/dup2.bin /tmp/after.txt; then
+  bad "the store ACCEPTED a second write over an existing key: conditional create is not enforced here"
+else
+  bad "the stored content after the second write matches neither input"
+fi
 expect_fail "a second completion marker is refused" python3 scripts/marker.py
 expect_fail "wrong age key cannot decrypt" bash -c "age-keygen -o /tmp/wrong.txt 2>/dev/null; age -d -i /tmp/wrong.txt -o /dev/null '$TMPDIR_BACKUP/database.dump.age'"
-expect_fail "config guard rejects a shared bucket" env B2_BACKUP_BUCKET=src python3 scripts/guard_config.py
-expect_fail "config guard rejects one shared identity" env B2_BACKUP_KEY_ID=srcuser python3 scripts/guard_config.py
+# A complete synthetic baseline, never printed, then exactly one change per case.
+BASELINE="PROD_READONLY_DATABASE_URL=postgres://u:notprinted@example.invalid:5432/db"
+env $BASELINE python3 scripts/guard_config.py >/dev/null && pass "config guard accepts a complete synthetic baseline" || bad "guard rejected a valid baseline"
+expect_fail "config guard rejects a shared bucket" env $BASELINE B2_BACKUP_BUCKET=src python3 scripts/guard_config.py
+expect_fail "config guard rejects one shared identity" env $BASELINE B2_BACKUP_KEY_ID=srcuser python3 scripts/guard_config.py
+expect_fail "config guard rejects a missing connection string" env -u PROD_READONLY_DATABASE_URL python3 scripts/guard_config.py
 
 echo "== restore"
-psql -X -q -v ON_ERROR_STOP=1 -d postgres -c "CREATE DATABASE restore_db;"
+# The fixture's own setup runs as the admin role; backup_reader never gets DDL.
+env PGUSER="$ADMIN_USER" PGPASSWORD="$ADMIN_PASS" psql -X -q -v ON_ERROR_STOP=1 -d postgres -c "CREATE DATABASE restore_db;"
 mkdir -p "$TMPDIR_BACKUP/objects" "$TMPDIR_BACKUP/out"
 AWS_ACCESS_KEY_ID=dstuser AWS_SECRET_ACCESS_KEY=dstpass12345 AWS_DEFAULT_REGION=us-east-1 \
   aws --endpoint-url http://127.0.0.1:9000 s3 cp --recursive "s3://dst/$PREFIX/objects" "$TMPDIR_BACKUP/objects" >/dev/null
@@ -257,7 +288,7 @@ PY
 [ $? -eq 0 ] || FAILED=1
 
 echo "== a prefix without _COMPLETE is not a backup"
-psql -X -q -v ON_ERROR_STOP=1 -d postgres -c "DROP DATABASE IF EXISTS restore_db;" -c "CREATE DATABASE restore_db;"
+env PGUSER="$ADMIN_USER" PGPASSWORD="$ADMIN_PASS" psql -X -q -v ON_ERROR_STOP=1 -d postgres -c "DROP DATABASE IF EXISTS restore_db;" -c "CREATE DATABASE restore_db;"
 python3 -c "import json,sys;m=json.load(open(sys.argv[1]));m['complete']=False;json.dump(m,open(sys.argv[2],'w'))" "$TMPDIR_BACKUP/_COMPLETE" "$TMPDIR_BACKUP/_COMPLETE.tampered"
 expect_fail "restore refuses a marker that does not say complete" bash -c \
   "printf 'postgres\n' | bash scripts/restore-local.sh --manifest '$TMPDIR_BACKUP/manifest.json.age' --key '$TMPDIR_BACKUP/id.txt' --dump '$TMPDIR_BACKUP/database.dump.age' --complete '$TMPDIR_BACKUP/_COMPLETE.tampered' --objects-dir '$TMPDIR_BACKUP/objects' --out '$TMPDIR_BACKUP/out3'"
