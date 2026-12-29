@@ -251,11 +251,10 @@ jobs:
         run: |
           set -euo pipefail
           TMP="$TMPDIR_BACKUP"
-          # Same normalisation as the restore side: the random \restrict token pair
-          # and sequence setval state differ between a source and its restore
-          # without meaning the schema changed.
-          norm() { grep -vE '^\\(un)?restrict |^SELECT pg_catalog\.setval'; }
-          pg_dump --snapshot="$SNAP" --schema-only --no-owner --no-privileges | norm | sha256sum | awk '{print $1}' > "$TMP/schema.sha256"
+          # One shared definition of a schema difference, so the backup and the
+          # restore can never drift apart again.
+          . scripts/lib/schema_norm.sh
+          pg_dump --snapshot="$SNAP" --schema-only --no-owner --no-privileges | norm_schema | sha256sum | awk '{print $1}' > "$TMP/schema.sha256"
           python3 scripts/snapshot_facts.py --snapshot "$SNAP" --out "$TMP/counts.tsv"
           head -n1 "$TMP/counts.tsv" | grep -qx $'table\tcount\tdigest' \
             || { echo "::error::the snapshot facts file is not in the expected tab-separated format"; exit 1; }
@@ -339,3 +338,4 @@ jobs:
           fi
           if [ -n "$TMP" ] && [ -d "$TMP" ]; then rm -rf "$TMP"; echo "temp dir removed"; fi
           echo "no artifacts uploaded; no secret printed; runner destroyed with the job"
+
