@@ -224,7 +224,7 @@ jobs:
           if [ -s "$TMP/plain2.out" ]; then echo "::error::early truncation produced output"; exit 1; fi
           echo "early truncation: rejected before any payload chunk, zero plaintext written"
 
-      - name: negative - tail truncation must exit non-zero (scope: exit status only)
+      - name: negative - tail truncation must exit non-zero (exit status only)
         run: |
           set -euo pipefail
           TMP="$TMPDIR_BACKUP"; ts="$(cat "$TMP/ts")"
