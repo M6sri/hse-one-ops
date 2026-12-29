@@ -56,10 +56,11 @@ SQL
 A_BODY="alpha-payload"; A_SHA="$(python3 -c "import hashlib,sys;print(hashlib.sha256(sys.argv[1].encode()).hexdigest())" "$A_BODY")"
 A_B64="$(printf '%s' "$A_BODY" | base64 -w0)"
 L_SHA="$(python3 -c "import hashlib;print(hashlib.sha256(b'').hexdigest())")"; L_B64=""
+C_BODY="store-only-payload"; C_SHA="$(python3 -c "import hashlib,sys;print(hashlib.sha256(sys.argv[1].encode()).hexdigest())" "$C_BODY")"
 B_BODY="legacy-shared-payload"; B_SHA="$(python3 -c "import hashlib,sys;print(hashlib.sha256(sys.argv[1].encode()).hexdigest())" "$B_BODY")"
 
 psql -X -q -v ON_ERROR_STOP=1 -d neondb \
-  -v a_sha="$A_SHA" -v a_b64="$A_B64" -v l_sha="$L_SHA" -v l_b64="$L_B64" -v b_sha="$B_SHA" <<'SQL'
+  -v a_sha="$A_SHA" -v a_b64="$A_B64" -v l_sha="$L_SHA" -v l_b64="$L_B64" -v b_sha="$B_SHA" -v c_sha="$C_SHA" <<'SQL'
 INSERT INTO public.attachment_blobs (sha256, mime_type, byte_size, data_base64)
   VALUES (:'a_sha','text/plain', 13, :'a_b64'),
          (:'l_sha','image/png', 0, :'l_b64');
@@ -70,7 +71,9 @@ INSERT INTO public.library_files (file_name, mime_type, byte_size, storage, sha2
 INSERT INTO public.library_files (file_name, mime_type, byte_size, storage, sha256, object_key)
   VALUES ('legacy-one.bin','application/octet-stream', length('legacy-shared-payload'), 's3', :'b_sha', 'legacy/lib/one'),
          ('legacy-two.bin','application/octet-stream', length('legacy-shared-payload'), 's3', :'b_sha', 'legacy/lib/two');
-INSERT INTO public.organizations (name, slug, logo_sha256) VALUES ('Demo','demo', :'l_sha');
+INSERT INTO public.attachment_blobs (sha256, mime_type, byte_size, data_base64)
+  VALUES (:'c_sha','image/png', length('store-only-payload'), '');
+INSERT INTO public.organizations (name, slug, logo_sha256) VALUES ('Demo','demo', :'c_sha');
 SQL
 [ $? -eq 0 ] && pass "synthetic database seeded (normal, zero-byte, logo, two legacy keys sharing one hash)" || bad "seeding failed"
 
@@ -104,7 +107,13 @@ AWS_ACCESS_KEY_ID=srcuser AWS_SECRET_ACCESS_KEY=srcpass12345 AWS_DEFAULT_REGION=
   aws --endpoint-url http://127.0.0.1:9000 s3 cp /tmp/b.bin s3://src/legacy/lib/one >/dev/null
 AWS_ACCESS_KEY_ID=srcuser AWS_SECRET_ACCESS_KEY=srcpass12345 AWS_DEFAULT_REGION=us-east-1 \
   aws --endpoint-url http://127.0.0.1:9000 s3 cp /tmp/b.bin s3://src/legacy/lib/two >/dev/null
-pass "legacy objects placed in the source bucket"
+printf '%s' "$C_BODY" > /tmp/c.bin
+AWS_ACCESS_KEY_ID=srcuser AWS_SECRET_ACCESS_KEY=srcpass12345 AWS_DEFAULT_REGION=us-east-1 \
+  aws --endpoint-url http://127.0.0.1:9000 s3 cp /tmp/c.bin "s3://src/blobs/${C_SHA:0:2}/$C_SHA" >/dev/null
+printf '' > /tmp/empty.bin
+AWS_ACCESS_KEY_ID=srcuser AWS_SECRET_ACCESS_KEY=srcpass12345 AWS_DEFAULT_REGION=us-east-1 \
+  aws --endpoint-url http://127.0.0.1:9000 s3 cp /tmp/empty.bin "s3://src/blobs/${L_SHA:0:2}/$L_SHA" >/dev/null
+pass "legacy objects, a canonical store-only object and a zero-byte object placed in the source bucket"
 
 echo "== create the read-only role with the repository's own SQL"
 sed "s/VALID UNTIL '.*'/VALID UNTIL '2030-01-01 00:00:00+00'/" sql/backup_reader_grants.sql > /tmp/grants.sql
@@ -144,24 +153,35 @@ cat > "$TMPDIR_BACKUP/inventory.sql" <<'SQL'
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SET TRANSACTION SNAPSHOT :'snap';
 COPY (
-  SELECT b.sha256, b.byte_size, 'db'::text AS source, NULL::text AS object_key FROM attachment_blobs b
+  -- A row with no database bytes is an index entry for a store object, not a copy.
+  SELECT b.sha256, b.byte_size,
+         CASE WHEN length(b.data_base64) > 0 THEN 'db' ELSE 's3' END,
+         CASE WHEN length(b.data_base64) > 0 THEN NULL
+              ELSE 'blobs/' || left(b.sha256,2) || '/' || b.sha256 END
+    FROM attachment_blobs b
   UNION ALL
   SELECT f.sha256, f.byte_size, 's3'::text, f.object_key FROM library_files f WHERE f.storage = 's3' AND f.object_key IS NOT NULL
   UNION ALL
   SELECT b.sha256, b.byte_size, 'db'::text, NULL::text FROM library_files f JOIN attachment_blobs b ON b.id = f.blob_id WHERE f.storage <> 's3' AND f.blob_id IS NOT NULL
   UNION ALL
-  SELECT o.logo_sha256, NULL::integer, 'logo'::text, NULL::text FROM organizations o WHERE o.logo_sha256 IS NOT NULL
+  SELECT o.logo_sha256, b.byte_size,
+         CASE WHEN length(b.data_base64) > 0 THEN 'logo' ELSE 's3' END,
+         CASE WHEN length(b.data_base64) > 0 THEN NULL
+              ELSE 'blobs/' || left(o.logo_sha256,2) || '/' || o.logo_sha256 END
+    FROM organizations o LEFT JOIN attachment_blobs b ON b.sha256 = o.logo_sha256
+   WHERE o.logo_sha256 IS NOT NULL
 ) TO STDOUT WITH (FORMAT csv, HEADER true);
 COMMIT;
 SQL
 psql -X -q -v ON_ERROR_STOP=1 -v snap="$SNAP" -f "$TMPDIR_BACKUP/inventory.sql" > "$TMPDIR_BACKUP/inventory.csv"
 python3 scripts/inventory.py "$TMPDIR_BACKUP/inventory.csv" "$TMPDIR_BACKUP/expected.json" \
   && pass "inventory built" || bad "inventory failed"
-python3 - "$TMPDIR_BACKUP/expected.json" "$A_SHA" "$L_SHA" <<'PYINV'
+python3 - "$TMPDIR_BACKUP/expected.json" "$A_SHA" "$C_SHA" "$L_SHA" <<'PYINV'
 import json, sys
-doc = json.load(open(sys.argv[1])); a_sha, l_sha = sys.argv[2], sys.argv[3]
+doc = json.load(open(sys.argv[1])); a_sha, c_sha, l_sha = sys.argv[2], sys.argv[3], sys.argv[4]
 keys = {o["object_key"] for o in doc["objects"]}
-want = {f"blobs/{a_sha[:2]}/{a_sha}", f"blobs/{l_sha[:2]}/{l_sha}", "legacy/lib/one", "legacy/lib/two"}
+want = {f"blobs/{a_sha[:2]}/{a_sha}", f"blobs/{c_sha[:2]}/{c_sha}", f"blobs/{l_sha[:2]}/{l_sha}",
+        "legacy/lib/one", "legacy/lib/two"}
 missing, extra = want - keys, keys - want
 print("PASS  every expected key is present, including both legacy keys sharing one hash"
       if not missing and not extra else f"FAIL  missing {sorted(missing)} extra {sorted(extra)}")
