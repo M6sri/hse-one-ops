@@ -72,8 +72,13 @@ def put(local, bucket, key, role, conditional=True):
     r = aws(args, role)
     if r.returncode != 0:
         err = (r.stderr or "").lower()
-        if conditional and any(t in err for t in ("notimplemented", "501", "not supported",
-                                                  "invalidrequest", "x-amz-if-none-match")):
+        # A refused conditional write is a capability answer, not an error: report
+        # it so the caller stops claiming the store enforces anything. An access
+        # denial is NOT that - it stays a hard failure.
+        access_denied = ("accessdenied" in err) or ("(403)" in err)
+        if conditional and not access_denied and any(
+                t in err for t in ("if-none-match", "unknown parameter", "invalid",
+                                   "notimplemented", "501", "not supported", "precondition")):
             return None, "unsupported"
         fail("upload refused by the store")
     h = hashlib.sha256()
