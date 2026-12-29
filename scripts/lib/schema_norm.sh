@@ -1,13 +1,7 @@
 #!/usr/bin/env bash
-# One definition of what counts as a schema difference, used by the backup
-# workflow, the restore script and the fixture. Two copies drift; one does not.
-#
-# Excluded on purpose, because they differ between a database and its restore
-# without meaning the schema changed:
-#   * the random \restrict / \unrestrict token pair that recent pg_dump versions
-#     emit;
-#   * SELECT pg_catalog.setval(...) lines, which carry a sequence's current value.
-# Everything else stays in, so a real difference is never hidden.
+# Shared schema normalisation for the backup, restore, and fixture.
+# Drop only pg_dump's randomly generated \restrict and \unrestrict commands.
+# Use AWK's numeric backslash character so shell/API quoting cannot drift.
 norm_schema() {
-  grep -vE '^\(un)?restrict |^SELECT pg_catalog\.setval'
+  awk 'BEGIN { slash=sprintf("%c",92) } $1 != (slash "restrict") && $1 != (slash "unrestrict") { print }'
 }
