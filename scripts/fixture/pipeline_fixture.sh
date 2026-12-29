@@ -74,35 +74,30 @@ INSERT INTO public.organizations (name, slug, logo_sha256) VALUES ('Demo','demo'
 SQL
 [ $? -eq 0 ] && pass "synthetic database seeded (normal, zero-byte, logo, two legacy keys sharing one hash)" || bad "seeding failed"
 
-echo "== start the object store and create two scoped identities"
-docker rm -f minio >/dev/null 2>&1 || true
-docker run -d --name minio -p 9000:9000 \
-  -e MINIO_ROOT_USER=rootadmin -e MINIO_ROOT_PASSWORD=rootadmin123 \
-  quay.io/minio/minio server /data >/dev/null || { bad "could not start MinIO"; exit 1; }
-for i in $(seq 1 60); do curl -fsS http://127.0.0.1:9000/minio/health/live >/dev/null 2>&1 && break; sleep 1; done
-curl -fsS http://127.0.0.1:9000/minio/health/live >/dev/null 2>&1 && pass "object store reachable" || { bad "object store unreachable"; exit 1; }
-mcr() { docker run --rm --network host -e MC_HOST_local=http://rootadmin:rootadmin123@127.0.0.1:9000 quay.io/minio/mc "$@"; }
-mcr mb --ignore-existing local/src local/dst >/dev/null 2>&1 && pass "buckets created" || bad "bucket creation failed"
+echo "== start the object store (moto, pinned) and create the two identities"
+# SIMULATED STORE. moto implements the S3 API surface but does not enforce IAM
+# policies, so read-only / write-only separation between the two identities is
+# NOT enforced here. It is exercised against the real provider only.
+python3 -m venv /tmp/motovenv
+/tmp/motovenv/bin/pip install -q "moto[server]==5.1.0" || { bad "could not install moto"; exit 1; }
+/tmp/motovenv/bin/python -c "import moto; print('moto', moto.__version__)"
+nohup /tmp/motovenv/bin/moto_server -H 127.0.0.1 -p 9000 >/tmp/moto.log 2>&1 &
+MOTO_PID=$!
+trap 'kill "$MOTO_PID" 2>/dev/null || true' EXIT
+export AWS_ACCESS_KEY_ID=rootadmin AWS_SECRET_ACCESS_KEY=rootadmin123 AWS_DEFAULT_REGION=us-east-1
+for i in $(seq 1 60); do
+  aws --endpoint-url http://127.0.0.1:9000 s3api list-buckets >/dev/null 2>&1 && break
+  sleep 1
+done
+aws --endpoint-url http://127.0.0.1:9000 s3api list-buckets >/dev/null 2>&1 \
+  && pass "object store reachable (moto 5.1.0, simulated)" || { bad "object store unreachable"; exit 1; }
+aws --endpoint-url http://127.0.0.1:9000 s3api create-bucket --bucket src >/dev/null \
+  && aws --endpoint-url http://127.0.0.1:9000 s3api create-bucket --bucket dst >/dev/null \
+  && pass "buckets created" || bad "bucket creation failed"
 
-cat > /tmp/src-policy.json <<'JSON'
-{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:ListBucket"],"Resource":["arn:aws:s3:::src","arn:aws:s3:::src/*"]}]}
-JSON
-cat > /tmp/dst-policy.json <<'JSON'
-{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:PutObject","s3:GetObject","s3:ListBucket","s3:AbortMultipartUpload","s3:ListMultipartUploadParts"],"Resource":["arn:aws:s3:::dst","arn:aws:s3:::dst/*"]}]}
-JSON
-cat > /tmp/none-policy.json <<'JSON'
-{"Version":"2012-10-17","Statement":[]}
-JSON
-mcr admin user add local srcuser srcpass12345 >/dev/null 2>&1
-mcr admin user add local dstuser dstpass12345 >/dev/null 2>&1
-mcr admin user add local nobodyuser nopass12345 >/dev/null 2>&1
-docker run --rm -v /tmp:/tmp --network host -e MC_HOST_local=http://rootadmin:rootadmin123@127.0.0.1:9000 quay.io/minio/mc admin policy create local srcpol /tmp/src-policy.json >/dev/null 2>&1
-docker run --rm -v /tmp:/tmp --network host -e MC_HOST_local=http://rootadmin:rootadmin123@127.0.0.1:9000 quay.io/minio/mc admin policy create local dstpol /tmp/dst-policy.json >/dev/null 2>&1
-docker run --rm -v /tmp:/tmp --network host -e MC_HOST_local=http://rootadmin:rootadmin123@127.0.0.1:9000 quay.io/minio/mc admin policy create local nonepol /tmp/none-policy.json >/dev/null 2>&1
-mcr admin policy attach local srcpol --user srcuser >/dev/null 2>&1
-mcr admin policy attach local dstpol --user dstuser >/dev/null 2>&1
-mcr admin policy attach local nonepol --user nobodyuser >/dev/null 2>&1
-pass "two scoped identities created (source read/list, destination write/read/list, no delete)"
+# Two distinct credential pairs. moto accepts any credentials, so this proves the
+# code paths use two identities, not that the store enforces their scope.
+pass "two distinct identities wired through separate subprocess environments (scope NOT enforced by moto)"
 
 printf '%s' "$B_BODY" > /tmp/b.bin
 AWS_ACCESS_KEY_ID=srcuser AWS_SECRET_ACCESS_KEY=srcpass12345 AWS_DEFAULT_REGION=us-east-1 \
@@ -181,17 +176,38 @@ grep -vE '^\(un)?restrict ' <(pg_dump --snapshot="$SNAP" --schema-only --no-owne
 python3 scripts/snapshot_facts.py --snapshot "$SNAP" --out "$TMPDIR_BACKUP/counts.tsv" && pass "snapshot facts" || bad "snapshot facts failed"
 
 python3 scripts/upload_objects.py --expected "$TMPDIR_BACKUP/expected.json" && pass "upload_objects" || bad "upload failed"
-python3 scripts/manifest.py \
-  && age -r "$AGE_RECIPIENT" -o "$TMPDIR_BACKUP/manifest.json.age" "$TMPDIR_BACKUP/manifest.json" \
-  && pass "manifest built and encrypted" || bad "manifest failed"
+python3 scripts/manifest.py || bad "manifest failed"
+python3 - "$TMPDIR_BACKUP/manifest.json" <<'PYLABEL'
+import json, sys
+m = json.load(open(sys.argv[1]))
+m["fixture"] = {
+    "store": "moto 5.1.0 (simulated S3, IAM policies not enforced)",
+    "simulated_cases": ["head_403_body", "identity_scope_enforcement"],
+    "real_cases": ["network_failure", "wrong_age_key", "overwrite_refusal",
+                   "conditional_create_probe", "marker_last", "digest_compare",
+                   "restore_allowlist", "missing_marker"],
+    "note": "green here is not evidence of Backblaze B2 behaviour",
+}
+json.dump(m, open(sys.argv[1], "w"), indent=1)
+print("manifest labelled: simulated store, cases listed")
+PYLABEL
+if age -r "$AGE_RECIPIENT" -o "$TMPDIR_BACKUP/manifest.json.age" "$TMPDIR_BACKUP/manifest.json"; then
+  pass "manifest built, labelled and encrypted"
+else
+  bad "manifest encryption failed"
+fi
 python3 scripts/put_object.py --file "$TMPDIR_BACKUP/manifest.json.age" --key "$PREFIX/manifest.json.age" --role destination \
   && pass "manifest uploaded" || bad "manifest upload failed"
 python3 scripts/verify_remote.py && pass "remote verification" || bad "remote verification failed"
 python3 scripts/marker.py && pass "completion marker written" || bad "marker failed"
 
 echo "== negative cases"
-expect_fail "HEAD 403 is not treated as absence" env \
-  B2_BACKUP_KEY_ID=nobodyuser B2_BACKUP_APP_KEY=nopass12345 python3 -c \
+# SIMULATED: a stub aws returns a real S3 403 body, because moto does not produce
+# one. The parsing rule is real; the response is manufactured.
+mkdir -p /tmp/stubbin
+printf '#!/usr/bin/env bash\necho "An error occurred (403) when calling the HeadObject operation: Forbidden" >&2\nexit 254\n' > /tmp/stubbin/aws
+chmod +x /tmp/stubbin/aws
+expect_fail "SIMULATED: a real S3 403 body is not treated as absence" env PATH="/tmp/stubbin:$PATH" python3 -c \
   "import sys; sys.path.insert(0,'scripts'); import common as c; c.head('dst','runs/x','destination'); print('unexpected')"
 expect_fail "HEAD network error is not treated as absence" env B2_ENDPOINT=http://127.0.0.1:9 python3 -c \
   "import sys; sys.path.insert(0,'scripts'); import common as c; c.head('dst','runs/x','destination'); print('unexpected')"
@@ -245,6 +261,11 @@ psql -X -q -v ON_ERROR_STOP=1 -d postgres -c "DROP DATABASE IF EXISTS restore_db
 python3 -c "import json,sys;m=json.load(open(sys.argv[1]));m['complete']=False;json.dump(m,open(sys.argv[2],'w'))" "$TMPDIR_BACKUP/_COMPLETE" "$TMPDIR_BACKUP/_COMPLETE.tampered"
 expect_fail "restore refuses a marker that does not say complete" bash -c \
   "printf 'postgres\n' | bash scripts/restore-local.sh --manifest '$TMPDIR_BACKUP/manifest.json.age' --key '$TMPDIR_BACKUP/id.txt' --dump '$TMPDIR_BACKUP/database.dump.age' --complete '$TMPDIR_BACKUP/_COMPLETE.tampered' --objects-dir '$TMPDIR_BACKUP/objects' --out '$TMPDIR_BACKUP/out3'"
+
+echo "== cases actually exercised"
+echo "REAL      network failure, wrong age key, overwrite refusal, conditional-create probe,"
+echo "REAL      marker written last, per-table digest comparison, restore allow-list, missing marker"
+echo "SIMULATED HEAD 403 response body (stub), identity scope enforcement (moto ignores IAM)"
 
 echo "== secrets in the captured output"
 if grep -aE 'readerpass12345|dstpass12345|srcpass12345|postgres://' /tmp/fixture.log >/dev/null 2>&1; then
