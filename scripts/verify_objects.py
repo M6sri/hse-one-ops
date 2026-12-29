@@ -2,7 +2,7 @@
 """Verify every required object before anything is uploaded.
 
 Database bytes are hashed as they stream out of the snapshot; object-store bytes
-are hashed as they stream from the source bucket. Nothing lands on disk, and only
+are hashed as they stream from the source bucket. Nothing lands on disk and only
 aggregate counts are printed. A missing object or a mismatch stops the run, so no
 completion marker is ever written for an incomplete backup.
 """
@@ -23,9 +23,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--expected", required=True)
     a = ap.parse_args()
-    want = {o["sha256"]: o for o in json.load(open(a.expected))["objects"]}
-    db_required = {s for s, o in want.items() if "db" in o["sources"] or "logo" in o["sources"]}
-    b2_required = {s for s, o in want.items() if "s3" in o["sources"]}
+    doc = json.load(open(a.expected))
+    objects = doc["objects"]
+    if not objects:
+        c.fail("the expected object list is empty")
 
     p = psql_stream("COPY (SELECT sha256, byte_size, data_base64 FROM attachment_blobs) "
                     "TO STDOUT WITH (FORMAT csv);")
@@ -42,28 +43,30 @@ def main():
         c.fail("the database stream failed: " + c.redact((p.stderr.read() or "")[:200]))
     if bad:
         c.fail(f"{bad} database blob(s) do not match their stored sha256/byte_size")
-    missing_db = sorted(db_required - seen)
 
-    missing_b2 = bad_b2 = checked_b2 = 0
-    for sha in sorted(b2_required):
-        o = want[sha]
-        key = o["object_key"] or f"blobs/{sha[:2]}/{sha}"
-        proc = c.get_stream(c.SRC_BUCKET(), key, "source")
+    missing_db = [o["object_key"] for o in objects
+                  if (set(o["sources"]) & {"db", "logo"}) and o["sha256"] not in seen]
+    if missing_db:
+        c.fail(f"{len(missing_db)} object(s) are referenced but have no bytes in the database")
+
+    checked = missing_b2 = bad_b2 = 0
+    for o in objects:
+        if "s3" not in o["sources"]:
+            continue
+        proc = c.get_stream(c.SRC_BUCKET(), o["object_key"], "source")
         h, n = hashlib.sha256(), 0
         for chunk in iter(lambda: proc.stdout.read(1 << 20), b""):
             h.update(chunk); n += len(chunk)
         if proc.wait() != 0:
             missing_b2 += 1; continue
-        checked_b2 += 1
-        if h.hexdigest() != sha or (o["byte_size"] and n != o["byte_size"]):
+        checked += 1
+        if h.hexdigest() != o["sha256"] or (o["byte_size"] is not None and n != o["byte_size"]):
             bad_b2 += 1
 
-    print(f"database bytes verified: {rows} blob rows, {len(db_required)} required hashes present")
-    print(f"object store bytes verified: {checked_b2} of {len(b2_required)} required objects")
-    if missing_db or missing_b2 or bad_b2:
-        if missing_db: print(f"::error::{len(missing_db)} required object(s) missing from the database")
-        if missing_b2: print(f"::error::{missing_b2} required object(s) missing from the object store")
-        if bad_b2:     print(f"::error::{bad_b2} object(s) whose bytes do not match their hash")
+    print(f"database bytes verified: {rows} blob rows, {len(seen)} hashes present")
+    print(f"object store bytes verified: {checked} of {sum(1 for o in objects if 's3' in o['sources'])} objects")
+    if missing_b2 or bad_b2:
+        print(f"::error::{missing_b2} object(s) missing from the store, {bad_b2} with mismatched bytes")
         c.fail("backup aborted before upload; nothing written, no completion marker exists")
     print("all required objects present and hash-verified")
 
