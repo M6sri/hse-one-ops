@@ -1,16 +1,19 @@
 # hse-one-ops/.github/workflows/backup-production.yml
-# PRODUCTION BACKUP - DRAFT, NOT WIRED, NEVER RUN.
+# PRODUCTION BACKUP - DRAFT, NOT WIRED, NEVER RUN AGAINST PRODUCTION.
 #
-# Design rules this file is built to keep:
-#   * Every value that could be a credential lives in the `backup-production`
-#     environment. Nothing is written in the repo. No `secrets.` value is ever
-#     printed, echoed, passed on a command line, or written to disk in plaintext.
-#   * The database is reached only through a dedicated read-only role that is not
-#     the owner, has no BYPASSRLS, and holds SELECT only.
-#   * The dump and the manifest are encrypted to an age PUBLIC key. The private
-#     key is not here and cannot be: restore happens outside this repository.
-#   * One backup is one immutable prefix. Nothing is overwritten, ever.
-#   * No artifact is uploaded. Logs carry aggregate numbers only.
+# Rules this file keeps, and how:
+#   * No credential in argv, ever. The one secret (a connection string) is turned
+#     into a 0600 PGPASSFILE in a private temp dir, and every psql/pg_dump call
+#     uses PG* environment variables instead of a URI argument.
+#   * Two separate object-store identities: a SOURCE key that can only read and
+#     list the attachments bucket, and a DESTINATION key that can write, read and
+#     list the separate private backup bucket and cannot delete. Each subprocess
+#     gets only the identity it needs.
+#   * Logs carry aggregate numbers only. No URI, no key, no object key is printed,
+#     and command stderr is passed through a redactor.
+#   * One backup is one unique prefix. Nothing is overwritten; a prefix without
+#     _COMPLETE is not a backup.
+#   * No artifact upload. The private age key is not here and cannot be.
 name: backup-production
 
 on:
@@ -24,7 +27,6 @@ on:
 permissions:
   contents: read
 
-# One backup at a time. A second run queues; it never cancels one in flight.
 concurrency:
   group: backup-production
   cancel-in-progress: false
@@ -39,25 +41,24 @@ jobs:
   backup:
     runs-on: ubuntu-24.04
     environment: backup-production   # required reviewer = owner; main only; secrets live here
-    timeout-minutes: 90
+    timeout-minutes: 120
 
     steps:
-      # ---------------- guards ----------------
       - name: guard - explicit confirmation
         env:
           CONFIRM: ${{ inputs.confirm }}
         run: |
           set -euo pipefail
-          if [ "${CONFIRM:-}" != "backup-production" ]; then
-            echo "::error::confirmation input missing or wrong"; exit 1
-          fi
+          [ "${CONFIRM:-}" = "backup-production" ] || { echo "::error::confirmation input missing or wrong"; exit 1; }
           echo "confirmation ok"
 
       - name: guard - configuration present, values never printed
         env:
           PGURL: ${{ secrets.PROD_READONLY_DATABASE_URL }}
-          B2_KEY_ID: ${{ secrets.B2_BACKUP_KEY_ID }}
-          B2_APP_KEY: ${{ secrets.B2_BACKUP_APP_KEY }}
+          SRC_ID: ${{ secrets.B2_SOURCE_KEY_ID }}
+          SRC_KEY: ${{ secrets.B2_SOURCE_APP_KEY }}
+          DST_ID: ${{ secrets.B2_BACKUP_KEY_ID }}
+          DST_KEY: ${{ secrets.B2_BACKUP_APP_KEY }}
           SRC_BUCKET: ${{ vars.B2_SOURCE_BUCKET }}
           DST_BUCKET: ${{ vars.B2_BACKUP_BUCKET }}
           ENDPOINT: ${{ vars.B2_BACKUP_ENDPOINT }}
@@ -66,51 +67,83 @@ jobs:
         run: |
           set -euo pipefail
           missing=""
-          for v in PGURL B2_KEY_ID B2_APP_KEY SRC_BUCKET DST_BUCKET ENDPOINT REGION RECIPIENT; do
+          for v in PGURL SRC_ID SRC_KEY DST_ID DST_KEY SRC_BUCKET DST_BUCKET ENDPOINT REGION RECIPIENT; do
             [ -n "${!v:-}" ] || missing="$missing $v"
           done
-          if [ -n "$missing" ]; then echo "::error::missing configuration:$missing"; exit 1; fi
+          [ -z "$missing" ] || { echo "::error::missing configuration:$missing"; exit 1; }
           case "$RECIPIENT" in age1*) ;; *) echo "::error::AGE_RECIPIENT is not an age public key"; exit 1;; esac
-          if [ "$SRC_BUCKET" = "$DST_BUCKET" ]; then
-            echo "::error::backup bucket must be a different bucket from the attachments bucket"; exit 1
-          fi
-          echo "configuration present (7 of 7; no values shown)"
+          [ "$SRC_BUCKET" != "$DST_BUCKET" ] || { echo "::error::the backup bucket must be a different bucket"; exit 1; }
+          [ "$SRC_ID" != "$DST_ID" ] || { echo "::error::the source and destination keys must be different identities"; exit 1; }
+          echo "configuration present: 10 of 10 (no values shown)"
 
-      - name: tools - pinned versions, client major must match the server
-        env:
-          PGURL: ${{ secrets.PROD_READONLY_DATABASE_URL }}
+      - name: workspace - private temp dir
         run: |
           set -euo pipefail
+          umask 077
+          TMP="$(mktemp -d "${RUNNER_TEMP}/backup.XXXXXXXX")"; chmod 700 "$TMP"
+          echo "TMPDIR_BACKUP=$TMP" >> "$GITHUB_ENV"
+          echo "temp dir ready (0700)"
+
+      - name: db - turn the one secret into a private PGPASSFILE, then drop it
+        env:
+          PGURL: ${{ secrets.PROD_READONLY_DATABASE_URL }}
+          TMP: ${{ env.TMPDIR_BACKUP }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          import os, sys, urllib.parse
+          url = os.environ["PGURL"]
+          u = urllib.parse.urlsplit(url)
+          if not u.hostname or not u.username or not u.password:
+              print("::error::the database secret is not a complete connection string", file=sys.stderr); sys.exit(1)
+          tmp = os.environ["TMP"]
+          path = os.path.join(tmp, "pgpass")
+          def esc(s): return s.replace("\\", "\\\\").replace(":", "\\:")
+          line = ":".join([u.hostname, str(u.port or 5432), urllib.parse.unquote(u.path.lstrip("/")),
+                           urllib.parse.unquote(u.username), esc(urllib.parse.unquote(u.password))])
+          fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+          with os.fdopen(fd, "w") as fh:
+              fh.write(line + "\n")
+          print(f"PGHOST={u.hostname}")
+          print(f"PGPORT={u.port or 5432}")
+          print(f"PGUSER={urllib.parse.unquote(u.username)}")
+          print(f"PGDATABASE={urllib.parse.unquote(u.path.lstrip('/'))}")
+          print(f"PGPASSFILE={path}")
+          print("PGSSLMODE=require")
+          print("PGCONNECT_TIMEOUT=20")
+          PY
+          echo "connection settings exported; the secret itself is no longer used"
+
+      - name: tools - pinned versions, client major must match the server
+        run: |
+          set -euo pipefail
+          san() { sed -E 's#([A-Za-z][A-Za-z0-9+.-]*)://[^[:space:]]*#<redacted-uri>#g'; }
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends "age=${AGE_PKG}" >/dev/null
           age --version | grep -qx "${AGE_MAJOR}" || { echo "::error::unexpected age version"; exit 1; }
-          server="$(psql "$PGURL" -Atq -c 'show server_version')"
-          server_major="${server%%.*}"
+          server="$(psql -X -Atq -c 'show server_version' 2> >(san >&2))"
+          [ "${server%%.*}" = "${PG_CLIENT_MAJOR}" ] \
+            || { echo "::error::server major ${server%%.*} does not match client major ${PG_CLIENT_MAJOR}"; exit 1; }
           pg_dump --version | grep -Eq "pg_dump \(PostgreSQL\) ${PG_CLIENT_MAJOR}\." \
             || { echo "::error::pg_dump client major is not ${PG_CLIENT_MAJOR}"; exit 1; }
-          [ "$server_major" = "${PG_CLIENT_MAJOR}" ] \
-            || { echo "::error::server major ${server_major} does not match client major ${PG_CLIENT_MAJOR}"; exit 1; }
           curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64-${AWS_CLI_VERSION}.zip" -o /tmp/awscli.zip
           unzip -q /tmp/awscli.zip -d /tmp/awscli
           sudo /tmp/awscli/aws/install --update >/dev/null
-          aws --version 2>&1 | grep -q "aws-cli/${AWS_CLI_VERSION} " \
-            || { echo "::error::unexpected aws-cli version"; exit 1; }
+          aws --version 2>&1 | grep -q "aws-cli/${AWS_CLI_VERSION} " || { echo "::error::unexpected aws-cli version"; exit 1; }
           rm -rf /tmp/awscli /tmp/awscli.zip
           echo "pinned tools ready: age ${AGE_MAJOR}, pg_dump ${PG_CLIENT_MAJOR}, aws-cli ${AWS_CLI_VERSION}, server ${server}"
 
-      - name: guard - the connection really is the read-only role
-        env:
-          PGURL: ${{ secrets.PROD_READONLY_DATABASE_URL }}
+      - name: guard - the connection really is a read-only role
         run: |
           set -euo pipefail
-          # Every assertion fails closed. If the role is ever widened, the backup
-          # stops instead of taking a dump with rights it should not have.
-          out="$(psql "$PGURL" -Atq -F'|' -c "
+          out="$(psql -X -Atq -F'|' -c "
             SELECT current_user,
                    (SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user),
                    (SELECT rolsuper     FROM pg_roles WHERE rolname = current_user),
                    (SELECT rolcreatedb  FROM pg_roles WHERE rolname = current_user),
                    (SELECT rolcreaterole FROM pg_roles WHERE rolname = current_user),
+                   (SELECT rolreplication FROM pg_roles WHERE rolname = current_user),
                    (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
                      WHERE c.relkind='r' AND n.nspname IN ('public','drizzle')
                        AND (has_table_privilege(current_user, c.oid, 'INSERT')
@@ -123,67 +156,48 @@ jobs:
                    has_schema_privilege(current_user,'public','CREATE')::int,
                    (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
                      WHERE c.relkind='r' AND n.nspname IN ('public','drizzle') AND c.relrowsecurity),
-                   -- any elevated predefined role (Neon hands neon_superuser to every role it
-                   -- creates itself, which is why this role is created with SQL instead)
-                   (SELECT count(*) FROM pg_auth_members m
-                      JOIN pg_roles r ON r.oid = m.roleid
+                   (SELECT count(*) FROM pg_auth_members m JOIN pg_roles r ON r.oid=m.roleid
                      WHERE m.member = (SELECT oid FROM pg_roles WHERE rolname = current_user)
                        AND r.rolname IN ('neon_superuser','pg_write_all_data','pg_read_server_files','pg_execute_server_program')),
+                   (SELECT count(*) FROM pg_auth_members m
+                     WHERE m.member = (SELECT oid FROM pg_roles WHERE rolname = current_user)),
+                   (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+                     WHERE n.nspname IN ('public','drizzle') AND has_function_privilege(current_user, p.oid, 'EXECUTE')),
+                   (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                     WHERE c.relkind='S' AND n.nspname IN ('public','drizzle')
+                       AND (has_sequence_privilege(current_user, c.oid, 'UPDATE')
+                         OR has_sequence_privilege(current_user, c.oid, 'USAGE'))),
                    current_setting('default_transaction_read_only')
           ")"
-          IFS='|' read -r who bypass super createdb createrole writable unreadable schema_create rls memberships txn_ro <<<"$out"
-          echo "role=${who} bypassrls=${bypass} superuser=${super} createdb=${createdb} createrole=${createrole}"
-          echo "tables with write privilege=${writable} unreadable tables=${unreadable} schema CREATE=${schema_create} RLS-enabled tables=${rls} elevated memberships=${memberships} default_transaction_read_only=${txn_ro}"
-          [ "$bypass" = "f" ] && [ "$super" = "f" ] && [ "$createdb" = "f" ] && [ "$createrole" = "f" ] \
-            || { echo "::error::the backup role has elevated attributes; refusing to run"; exit 1; }
-          [ "$writable" = "0" ] || { echo "::error::the backup role can write; refusing to run"; exit 1; }
-          [ "$unreadable" = "0" ] || { echo "::error::the backup role cannot read every table; a dump would be incomplete"; exit 1; }
-          [ "$schema_create" = "0" ] || { echo "::error::the backup role can create in schema public"; exit 1; }
-          [ "$memberships" = "0" ] || { echo "::error::the backup role is a member of an elevated predefined role (neon_superuser / pg_write_all_data / server-side file or program roles)"; exit 1; }
-          [ "$txn_ro" = "on" ] || { echo "::error::default_transaction_read_only is not on for the backup role"; exit 1; }
-          # Row-level security would silently filter the dump. Today no table has RLS.
-          # If that changes, this stops the backup and asks for a decision instead of
-          # shipping a backup that is quietly missing rows.
-          [ "$rls" = "0" ] || { echo "::error::RLS is enabled on ${rls} table(s); a filtered dump is not a backup. Decide before running."; exit 1; }
-          echo "role verified: read-only, not owner, no BYPASSRLS, full read coverage, no RLS filtering"
+          IFS='|' read -r who bypass super createdb createrole repl writable unreadable schema_create rls elevated memberships funcs seqwrite txn_ro <<<"$out"
+          echo "role=${who} bypassrls=${bypass} super=${super} createdb=${createdb} createrole=${createrole} replication=${repl}"
+          echo "write-privileged tables=${writable} unreadable tables=${unreadable} schema CREATE=${schema_create} RLS tables=${rls}"
+          echo "elevated memberships=${elevated} all memberships=${memberships} executable functions=${funcs} writable sequences=${seqwrite} default_transaction_read_only=${txn_ro}"
+          for pair in "bypass:f" "super:f" "createdb:f" "createrole:f" "repl:f" \
+                      "writable:0" "unreadable:0" "schema_create:0" "rls:0" "elevated:0" "memberships:0" "seqwrite:0" "txn_ro:on"; do
+            key="${pair%%:*}"; want="${pair#*:}"
+            [ "${!key}" = "$want" ] || { echo "::error::read-only proof failed on '${key}'"; exit 1; }
+          done
+          echo "read-only proof passed from the catalog; no write was attempted"
 
-      # ---------------- one snapshot for dump and manifest ----------------
-      - name: workspace - private temp dir
-        run: |
-          set -euo pipefail
-          TMP="$(mktemp -d "${RUNNER_TEMP}/backup.XXXXXXXX")"; chmod 700 "$TMP"
-          echo "TMPDIR_BACKUP=$TMP" >> "$GITHUB_ENV"
-          echo "temp dir ready"
-
-      - name: snapshot - export a single consistent snapshot and hold it open
-        env:
-          PGURL: ${{ secrets.PROD_READONLY_DATABASE_URL }}
+      - name: snapshot - one exported snapshot feeds the dump and the manifest
         run: |
           set -euo pipefail
           TMP="$TMPDIR_BACKUP"
-          # The exporting session must stay alive for the whole job, so it runs in the
-          # background and parks on pg_sleep. The dump and the object inventory both
-          # import this one snapshot, so the manifest describes exactly the database
-          # the dump was taken from.
-          psql "$PGURL" -v ON_ERROR_STOP=1 -Atq > "$TMP/snapshot.out" 2>"$TMP/snapshot.err" <<'SQL' &
+          psql -X -Atq -v ON_ERROR_STOP=1 > "$TMP/snapshot.out" 2>"$TMP/snapshot.err" <<'SQL' &
           BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
           SELECT pg_export_snapshot();
-          SELECT pg_sleep(4800);
+          SELECT pg_sleep(6600);
           COMMIT;
           SQL
           echo $! > "$TMP/snapshot.pid"
-          for _ in $(seq 1 30); do
-            if [ -s "$TMP/snapshot.out" ]; then break; fi
-            sleep 1
-          done
+          for _ in $(seq 1 30); do [ -s "$TMP/snapshot.out" ] && break; sleep 1; done
           SNAP="$(head -n1 "$TMP/snapshot.out" | tr -d '[:space:]')"
-          if [ -z "$SNAP" ]; then echo "::error::could not export a snapshot"; cat "$TMP/snapshot.err" | head -5; exit 1; fi
+          [ -n "$SNAP" ] || { echo "::error::could not export a snapshot"; exit 1; }
           echo "SNAP=$SNAP" >> "$GITHUB_ENV"
           echo "snapshot exported and held open"
 
-      - name: inventory - every object this backup must contain, from the same snapshot
-        env:
-          PGURL: ${{ secrets.PROD_READONLY_DATABASE_URL }}
+      - name: inventory - every object this backup must contain, from that snapshot
         run: |
           set -euo pipefail
           TMP="$TMPDIR_BACKUP"
@@ -191,176 +205,123 @@ jobs:
           BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
           SET TRANSACTION SNAPSHOT :'snap';
           COPY (
-            -- bytes the app keeps in the database, one row per content hash
             SELECT b.sha256, b.byte_size, 'db'::text AS source, NULL::text AS object_key
               FROM attachment_blobs b
             UNION ALL
-            -- library files whose bytes are on B2
             SELECT f.sha256, f.byte_size, 's3'::text, f.object_key
-              FROM library_files f
-             WHERE f.storage = 's3' AND f.object_key IS NOT NULL
+              FROM library_files f WHERE f.storage = 's3' AND f.object_key IS NOT NULL
             UNION ALL
-            -- library files whose bytes are still in the database
             SELECT b.sha256, b.byte_size, 'db'::text, NULL::text
               FROM library_files f JOIN attachment_blobs b ON b.id = f.blob_id
              WHERE f.storage <> 's3' AND f.blob_id IS NOT NULL
             UNION ALL
-            -- organisation logos: content hash only, no size column
             SELECT o.logo_sha256, NULL::integer, 'logo'::text, NULL::text
-              FROM organizations o
-             WHERE o.logo_sha256 IS NOT NULL
+              FROM organizations o WHERE o.logo_sha256 IS NOT NULL
           ) TO STDOUT WITH (FORMAT csv, HEADER true);
           COMMIT;
           SQL
-          psql "$PGURL" -v ON_ERROR_STOP=1 -v snap="$SNAP" -q -f "$TMP/inventory.sql" > "$TMP/inventory.csv"
-          python3 - "$TMP/inventory.csv" "$TMP/expected.json" <<'PY'
-          import csv, json, sys
-          src, dst = sys.argv[1], sys.argv[2]
-          rows, seen = [], {}
-          with open(src, newline='') as fh:
-              for r in csv.DictReader(fh):
-                  sha = (r["sha256"] or "").strip()
-                  if not sha:
-                      continue
-                  size = int(r["byte_size"]) if r["byte_size"] not in ("", None) else None
-                  key = r["object_key"] or f"blobs/{sha[:2]}/{sha}"
-                  prev = seen.get(sha)
-                  if prev and prev["byte_size"] and size and prev["byte_size"] != size:
-                      raise SystemExit(f"size disagreement for one hash: {sha}")
-                  seen[sha] = {"sha256": sha, "byte_size": prev["byte_size"] if prev and prev["byte_size"] else size,
-                               "sources": sorted(set((prev["sources"] if prev else []) + [r["source"]])),
-                               "object_key": key}
-          rows = sorted(seen.values(), key=lambda x: x["sha256"])
-          json.dump({"objects": rows}, open(dst, "w"), indent=1)
-          print(f"inventory: {len(rows)} distinct objects, sources: "
-                + ", ".join(sorted({s for r in rows for s in r['sources']})))
-          PY
+          psql -X -q -v ON_ERROR_STOP=1 -v snap="$SNAP" -f "$TMP/inventory.sql" > "$TMP/inventory.csv"
+          python3 scripts/inventory.py "$TMP/inventory.csv" "$TMP/expected.json"
 
-      - name: verify - every required object is present and its bytes match the hash
+      - name: verify - every required object present, bytes match, before anything is uploaded
         env:
-          PGURL: ${{ secrets.PROD_READONLY_DATABASE_URL }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.B2_BACKUP_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_BACKUP_APP_KEY }}
-          AWS_DEFAULT_REGION: ${{ vars.B2_BACKUP_REGION }}
-          SRC_BUCKET: ${{ vars.B2_SOURCE_BUCKET }}
-          ENDPOINT: ${{ vars.B2_BACKUP_ENDPOINT }}
+          B2_SOURCE_KEY_ID: ${{ secrets.B2_SOURCE_KEY_ID }}
+          B2_SOURCE_APP_KEY: ${{ secrets.B2_SOURCE_APP_KEY }}
+          B2_SOURCE_BUCKET: ${{ vars.B2_SOURCE_BUCKET }}
+          B2_ENDPOINT: ${{ vars.B2_BACKUP_ENDPOINT }}
+          B2_REGION: ${{ vars.B2_BACKUP_REGION }}
         run: |
           set -euo pipefail
-          TMP="$TMPDIR_BACKUP"
-          # Bytes are hashed as they stream. Nothing is written to disk, nothing is
-          # printed but aggregate counts. A missing object or a hash mismatch fails
-          # the run, and a failed run never writes the completion marker, so it can
-          # never be mistaken for a backup.
-          python3 scripts/verify_objects.py \
-            --expected "$TMP/expected.json" \
-            --pgurl "$PGURL" --snapshot "$SNAP" \
-            --src-bucket "$SRC_BUCKET" --endpoint "$ENDPOINT"
+          python3 scripts/verify_objects.py --expected "$TMPDIR_BACKUP/expected.json"
 
-      # ---------------- dump ----------------
-      - name: dump - encrypt in the pipe, no plaintext dump ever on disk
+      - name: dump - encrypted in the pipe, no plaintext dump ever on disk
         env:
-          PGURL: ${{ secrets.PROD_READONLY_DATABASE_URL }}
           RECIPIENT: ${{ vars.AGE_RECIPIENT }}
         run: |
           set -euo pipefail
           TMP="$TMPDIR_BACKUP"
           ts="$(date -u +%Y%m%dT%H%M%SZ)"; echo "$ts" > "$TMP/ts"
-          echo "PREFIX=runs/${ts}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
-          pg_dump "$PGURL" --snapshot="$SNAP" -Fc --no-owner --no-privileges \
+          rand="$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          echo "PREFIX=runs/${ts}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${rand}" >> "$GITHUB_ENV"
+          pg_dump --snapshot="$SNAP" -Fc --no-owner --no-privileges \
             | age -r "$RECIPIENT" -o "$TMP/database.dump.age" \
             || { echo "::error::dump/encrypt pipeline failed"; exit 1; }
           sha256sum "$TMP/database.dump.age" | awk '{print $1}' > "$TMP/database.dump.sha256"
           echo "database dump encrypted: $(stat -c%s "$TMP/database.dump.age") bytes ciphertext"
 
-      # ---------------- upload, immutable ----------------
-      - name: upload - objects, dump, manifest, marker; nothing overwritten
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.B2_BACKUP_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_BACKUP_APP_KEY }}
-          AWS_DEFAULT_REGION: ${{ vars.B2_BACKUP_REGION }}
-          DST_BUCKET: ${{ vars.B2_BACKUP_BUCKET }}
-          ENDPOINT: ${{ vars.B2_BACKUP_ENDPOINT }}
-          RECIPIENT: ${{ vars.AGE_RECIPIENT }}
-          PGURL: ${{ secrets.PROD_READONLY_DATABASE_URL }}
-          SRC_BUCKET: ${{ vars.B2_SOURCE_BUCKET }}
+      - name: snapshot facts - schema digest, table counts, journal (for restore verification)
         run: |
           set -euo pipefail
           TMP="$TMPDIR_BACKUP"
-          put() { # put <local-file> <key>  - refuses to overwrite an existing key
-            local f="$1" k="$2"
-            if aws --endpoint-url "$ENDPOINT" s3api head-object --bucket "$DST_BUCKET" --key "$k" >/dev/null 2>&1; then
-              echo "::error::refusing to overwrite an existing backup object"; exit 1
-            fi
-            aws --endpoint-url "$ENDPOINT" s3 cp --only-show-errors --no-progress "$f" "s3://${DST_BUCKET}/${k}"
-          }
-          # referenced objects, each encrypted on its own so a single object can be
-          # restored without touching the rest
-          python3 scripts/upload_objects.py \
-            --expected "$TMP/expected.json" --src-bucket "$SRC_BUCKET" --endpoint "$ENDPOINT" \
-            --dst-bucket "$DST_BUCKET" --prefix "$PREFIX" --recipient "$RECIPIENT" \
-            --pgurl "$PGURL" --snapshot "$SNAP" --tmp "$TMP"
-          put "$TMP/database.dump.age" "$PREFIX/database.dump.age"
-          echo "objects and dump uploaded under ${PREFIX}"
+          norm() { grep -vE '^\\(un)?restrict '; }
+          pg_dump --snapshot="$SNAP" --schema-only --no-owner --no-privileges | norm | sha256sum | awk '{print $1}' > "$TMP/schema.sha256"
+          psql -X -Atq -v ON_ERROR_STOP=1 -v snap="$SNAP" -f - > "$TMP/counts.tsv" <<'SQL'
+          BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+          SET TRANSACTION SNAPSHOT :'snap';
+          SELECT n.nspname || '.' || c.relname, (xpath('/row/c/text()',
+                   query_to_xml(format('SELECT count(*) AS c FROM %I.%I', n.nspname, c.relname),
+                   false, true, '')))[1]::text::bigint
+            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE c.relkind = 'r' AND n.nspname IN ('public','drizzle')
+           ORDER BY 1;
+          SELECT 'drizzle.__drizzle_migrations', count(*) FROM drizzle.__drizzle_migrations;
+          COMMIT;
+          SQL
+          echo "schema digest and table counts recorded ($(wc -l < "$TMP/counts.tsv") rows)"
 
-      - name: manifest - one encrypted record tying the dump to its objects
+      - name: upload - probe conditional create, then dump and objects
         env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.B2_BACKUP_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_BACKUP_APP_KEY }}
-          AWS_DEFAULT_REGION: ${{ vars.B2_BACKUP_REGION }}
-          DST_BUCKET: ${{ vars.B2_BACKUP_BUCKET }}
-          ENDPOINT: ${{ vars.B2_BACKUP_ENDPOINT }}
+          AGE_RECIPIENT: ${{ vars.AGE_RECIPIENT }}
+          B2_SOURCE_KEY_ID: ${{ secrets.B2_SOURCE_KEY_ID }}
+          B2_SOURCE_APP_KEY: ${{ secrets.B2_SOURCE_APP_KEY }}
+          B2_SOURCE_BUCKET: ${{ vars.B2_SOURCE_BUCKET }}
+          B2_BACKUP_KEY_ID: ${{ secrets.B2_BACKUP_KEY_ID }}
+          B2_BACKUP_APP_KEY: ${{ secrets.B2_BACKUP_APP_KEY }}
+          B2_BACKUP_BUCKET: ${{ vars.B2_BACKUP_BUCKET }}
+          B2_ENDPOINT: ${{ vars.B2_BACKUP_ENDPOINT }}
+          B2_REGION: ${{ vars.B2_BACKUP_REGION }}
           RECIPIENT: ${{ vars.AGE_RECIPIENT }}
         run: |
           set -euo pipefail
-          TMP="$TMPDIR_BACKUP"
-          python3 - "$TMP" "$PREFIX" "$GITHUB_SHA" "$GITHUB_RUN_ID" <<'PY'
-          import json, os, sys, hashlib
-          tmp, prefix, commit, run_id = sys.argv[1:5]
-          exp = json.load(open(os.path.join(tmp, "expected.json")))
-          dump_sha = open(os.path.join(tmp, "database.dump.sha256")).read().strip()
-          dump_bytes = os.path.getsize(os.path.join(tmp, "database.dump.age"))
-          objs = [{"sha256": o["sha256"], "byte_size": o["byte_size"], "sources": o["sources"],
-                   "source_key": o["object_key"],
-                   "backup_key": f'{prefix}/objects/{o["object_key"]}.age'} for o in exp["objects"]]
-          m = {"format": "hse-one-backup/1", "created_utc": open(os.path.join(tmp, "ts")).read().strip(),
-               "commit": commit, "run_id": run_id, "prefix": prefix,
-               "database": {"key": f"{prefix}/database.dump.age", "sha256": dump_sha, "ciphertext_bytes": dump_bytes},
-               "objects": objs,
-               "counts": {"objects": len(objs), "object_bytes": sum(o["byte_size"] or 0 for o in objs)},
-               "encryption": "age x25519, one recipient, recipient public key held in repo variable AGE_RECIPIENT",
-               "restore": "owner-side only, private temporary database, see docs/backup-production.md"}
-          raw = json.dumps(m, sort_keys=True, indent=1).encode()
-          open(os.path.join(tmp, "manifest.json"), "wb").write(raw)
-          print(f"manifest built: {len(objs)} objects, dump {dump_bytes} bytes ciphertext, "
-                f"manifest sha256 {hashlib.sha256(raw).hexdigest()[:16]}...")
-          PY
-          age -r "$RECIPIENT" -o "$TMP/manifest.json.age" "$TMP/manifest.json"
-          rm -f "$TMP/manifest.json"
-          if aws --endpoint-url "$ENDPOINT" s3api head-object --bucket "$DST_BUCKET" --key "$PREFIX/manifest.json.age" >/dev/null 2>&1; then
-            echo "::error::refusing to overwrite an existing manifest"; exit 1
-          fi
-          aws --endpoint-url "$ENDPOINT" s3 cp --only-show-errors --no-progress \
-            "$TMP/manifest.json.age" "s3://${DST_BUCKET}/${PREFIX}/manifest.json.age"
-          echo "manifest uploaded (encrypted)"
+          python3 scripts/upload_objects.py --expected "$TMPDIR_BACKUP/expected.json"
+
+      - name: manifest - encrypted record tying the dump to its objects
+        env:
+          B2_BACKUP_KEY_ID: ${{ secrets.B2_BACKUP_KEY_ID }}
+          B2_BACKUP_APP_KEY: ${{ secrets.B2_BACKUP_APP_KEY }}
+          B2_BACKUP_BUCKET: ${{ vars.B2_BACKUP_BUCKET }}
+          B2_ENDPOINT: ${{ vars.B2_BACKUP_ENDPOINT }}
+          B2_REGION: ${{ vars.B2_BACKUP_REGION }}
+          RECIPIENT: ${{ vars.AGE_RECIPIENT }}
+        run: |
+          set -euo pipefail
+          python3 scripts/manifest.py
+          age -r "$RECIPIENT" -o "$TMPDIR_BACKUP/manifest.json.age" "$TMPDIR_BACKUP/manifest.json"
+          rm -f "$TMPDIR_BACKUP/manifest.json"
+          python3 scripts/put_object.py --file "$TMPDIR_BACKUP/manifest.json.age" \
+            --key "$PREFIX/manifest.json.age" --role destination
+
+      - name: verify remote - every uploaded item re-read, hashed and measured
+        env:
+          B2_BACKUP_KEY_ID: ${{ secrets.B2_BACKUP_KEY_ID }}
+          B2_BACKUP_APP_KEY: ${{ secrets.B2_BACKUP_APP_KEY }}
+          B2_BACKUP_BUCKET: ${{ vars.B2_BACKUP_BUCKET }}
+          B2_ENDPOINT: ${{ vars.B2_BACKUP_ENDPOINT }}
+          B2_REGION: ${{ vars.B2_BACKUP_REGION }}
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_remote.py
 
       - name: marker - a backup counts only once this exists
         env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.B2_BACKUP_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_BACKUP_APP_KEY }}
-          AWS_DEFAULT_REGION: ${{ vars.B2_BACKUP_REGION }}
-          DST_BUCKET: ${{ vars.B2_BACKUP_BUCKET }}
-          ENDPOINT: ${{ vars.B2_BACKUP_ENDPOINT }}
+          B2_BACKUP_KEY_ID: ${{ secrets.B2_BACKUP_KEY_ID }}
+          B2_BACKUP_APP_KEY: ${{ secrets.B2_BACKUP_APP_KEY }}
+          B2_BACKUP_BUCKET: ${{ vars.B2_BACKUP_BUCKET }}
+          B2_ENDPOINT: ${{ vars.B2_BACKUP_ENDPOINT }}
+          B2_REGION: ${{ vars.B2_BACKUP_REGION }}
         run: |
           set -euo pipefail
-          TMP="$TMPDIR_BACKUP"
-          dump_sha="$(cat "$TMP/database.dump.sha256")"
-          man_sha="$(sha256sum "$TMP/manifest.json.age" | awk '{print $1}')"
-          jq -n --arg p "$PREFIX" --arg d "$dump_sha" --arg m "$man_sha" --arg t "$(cat "$TMP/ts")" \
-             --arg c "$GITHUB_SHA" --arg r "$GITHUB_RUN_ID" \
-             '{format:"hse-one-backup-marker/1", prefix:$p, created_utc:$t, commit:$c, run_id:$r,
-               dump_sha256:$d, manifest_sha256:$m, complete:true}' > "$TMP/_COMPLETE"
-          aws --endpoint-url "$ENDPOINT" s3 cp --only-show-errors --no-progress \
-            "$TMP/_COMPLETE" "s3://${DST_BUCKET}/${PREFIX}/_COMPLETE"
+          python3 scripts/marker.py
           echo "backup complete: ${PREFIX}"
 
       - name: cleanup - always
