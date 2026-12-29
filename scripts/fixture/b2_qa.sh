@@ -224,3 +224,5 @@ if grep -aE "B2_SOURCE_APP_KEY|B2_BACKUP_APP_KEY" /tmp/b2qa.log >/dev/null 2>&1;
 kill "$(cat "$TMPDIR_BACKUP/snapshot.pid")" 2>/dev/null || true
 if [ "$FAILED" = "0" ]; then echo "B2 QA RESULT: ALL PASS"; else echo "B2 QA RESULT: FAILURES PRESENT"; fi
 exit "$FAILED"
+
+# rerun trigger after secret correction
