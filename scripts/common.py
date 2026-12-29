@@ -45,20 +45,23 @@ def aws(args, role, capture=False):
                           stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
                           stderr=subprocess.PIPE, text=True)
 
-def head(bucket, key, role):
-    """Return 'present' or 'absent'.
+AWS_ERR = re.compile(r"An error occurred \(([A-Za-z0-9_.]+)\)")
 
-    Only a confirmed 404 means absent. A 403, a 5xx or a network error is not
-    absence, and treating it as absence is how a backup silently overwrites an
-    earlier one - so everything else fails the run.
-    """
+# Only these S3 error codes mean "there is no object there". A 403, a 500, a
+# timeout, a DNS failure or a proxy error is a failure, never absence - treating
+# one as absence is exactly how a backup overwrites an earlier one.
+ABSENT_CODES = {"404", "NoSuchKey", "NotFound"}
+
+def head(bucket, key, role):
+    """Return 'present' or 'absent', decided by the S3 error code alone."""
     r = aws(["s3api", "head-object", "--bucket", bucket, "--key", key], role, capture=True)
     if r.returncode == 0:
         return "present"
-    err = (r.stderr or "").lower()
-    if "404" in err or "not found" in err or "nosuchkey" in err:
+    m = AWS_ERR.search(r.stderr or "")
+    code = m.group(1) if m else None
+    if code in ABSENT_CODES:
         return "absent"
-    fail("HEAD failed in a way that is not a 404; refusing to treat it as absent")
+    fail(f"HEAD failed with {code or 'no parseable S3 error code'}; refusing to treat it as absent")
 
 def put(local, bucket, key, role, conditional=True):
     """Upload, refusing to replace anything. Returns (sha256, status)."""
@@ -85,6 +88,14 @@ def get_stream(bucket, key, role):
                              f"s3://{bucket}/{key}", "-"],
                             env=aws_env(role), stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL)
+
+def sha256_of(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 def state_path():
     return os.path.join(TMP(), "uploaded.json")
