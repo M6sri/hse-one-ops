@@ -37,6 +37,8 @@ def upload(local, key, state):
             c.fail("an object already exists at this run's key; refusing to overwrite")
     digest, status = c.put(local, c.DST_BUCKET(), key, "destination",
                            conditional=state["conditional_create"] is not False)
+    if status == "refused":
+        c.fail("the store refused the conditional write because the key already exists")
     if status == "unsupported":
         state["conditional_create"] = False
         if c.head(c.DST_BUCKET(), key, "destination") == "present":
@@ -83,11 +85,16 @@ def probe_conditional_create(tmp):
     with open(probe_path, "w") as fh:
         fh.write("conditional-create probe\n")
     key = f"{os.environ['PREFIX']}/_probe"
-    first, status = c.put(probe_path, c.DST_BUCKET(), key, "destination", conditional=True)
-    if status == "unsupported":
+    try:
+        first, status = c.put(probe_path, c.DST_BUCKET(), key, "destination", conditional=True)
+        if status == "unsupported":
+            return False
+        second, status2 = c.put(probe_path, c.DST_BUCKET(), key, "destination", conditional=True)
+        return status2 == "refused"
+    except SystemExit:
+        # The store could not answer the probe at all; record "not supported"
+        # rather than aborting a backup over a capability question.
         return False
-    second, status2 = c.put(probe_path, c.DST_BUCKET(), key, "destination", conditional=True)
-    return not (status2 == "ok")
 
 def main():
     ap = argparse.ArgumentParser()
