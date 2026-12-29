@@ -220,9 +220,9 @@ jobs:
              WHERE f.storage <> 's3' AND f.blob_id IS NOT NULL
             UNION ALL
             SELECT o.logo_sha256, b.byte_size,
-                   CASE WHEN length(b.data_base64) > 0 THEN 'logo' ELSE 's3' END,
+                   CASE WHEN length(b.data_base64) > 0 THEN 'logo' ELSE 's3' END AS source,
                    CASE WHEN length(b.data_base64) > 0 THEN NULL
-                        ELSE 'blobs/' || left(o.logo_sha256, 2) || '/' || o.logo_sha256 END
+                        ELSE 'blobs/' || left(o.logo_sha256, 2) || '/' || o.logo_sha256 END AS object_key
               FROM organizations o
               LEFT JOIN attachment_blobs b ON b.sha256 = o.logo_sha256
              WHERE o.logo_sha256 IS NOT NULL
