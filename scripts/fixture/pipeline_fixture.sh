@@ -299,19 +299,45 @@ printf 'postgres\n' | bash scripts/restore-local.sh \
   && pass "restore completed and verified" || bad "restore failed"
 
 python3 - "$TMPDIR_BACKUP" <<'PY'
+# Every object the manifest lists must come back out of the downloaded bundle with
+# the bytes the database said it had. A zero-byte object is checked by its size and
+# by sha256(""), never assumed present: with an empty data_base64 the row cannot say
+# whether the zero bytes live in the database or in the store, so this proves the
+# store path only.
 import hashlib, json, os, sys
 tmp = sys.argv[1]
-m = json.load(open(os.path.join(tmp, "manifest.json"))) if os.path.exists(os.path.join(tmp, "manifest.json")) else None
-restored = []
-for root, _, files in os.walk(os.path.join(tmp, "out")):
+m = json.load(open(os.path.join(tmp, "manifest.json")))
+out = os.path.join(tmp, "out")
+EMPTY = hashlib.sha256(b"").hexdigest()
+problems, zero_seen, have = [], 0, set()
+for root, _, files in os.walk(out):
     for f in files:
-        p = os.path.join(root, f)
-        rel = os.path.relpath(p, os.path.join(tmp, "out"))
-        restored.append(rel)
-want = {"legacy/lib/one", "legacy/lib/two"}
-missing = want - set(restored)
-print("PASS  both legacy keys restored as separate files" if not missing else f"FAIL  missing restored keys: {sorted(missing)}")
-sys.exit(0 if not missing else 1)
+        have.add(os.path.relpath(os.path.join(root, f), out))
+for o in m["objects"]:
+    rel = o["backup_key"].split("/objects/", 1)[-1]
+    if rel.endswith(".age"):
+        rel = rel[:-4]
+    p = os.path.join(out, rel)
+    if not os.path.isfile(p):
+        problems.append(f"not restored: {o['object_key']}")
+        continue
+    n = os.path.getsize(p)
+    h = hashlib.sha256(open(p, "rb").read()).hexdigest()
+    if h != o["sha256"] or (o["byte_size"] is not None and n != o["byte_size"]):
+        problems.append(f"content mismatch: {o['object_key']}")
+    if o["byte_size"] == 0:
+        zero_seen += 1
+        if n != 0 or h != EMPTY:
+            problems.append(f"zero-byte object restored wrong: {o['object_key']}")
+missing = {"legacy/lib/one", "legacy/lib/two"} - have
+if missing:
+    problems.append(f"missing restored legacy keys: {sorted(missing)}")
+if zero_seen < 1:
+    problems.append("no zero-byte object in the manifest, so that case proved nothing")
+print(f"PASS  all {len(m['objects'])} objects restored byte-for-byte from the downloaded bundle, "
+      f"including {zero_seen} zero-byte object(s) and both legacy keys"
+      if not problems else "FAIL  " + "; ".join(problems))
+sys.exit(0 if not problems else 1)
 PY
 [ $? -eq 0 ] || FAILED=1
 
