@@ -251,7 +251,10 @@ jobs:
         run: |
           set -euo pipefail
           TMP="$TMPDIR_BACKUP"
-          norm() { grep -vE '^\\(un)?restrict '; }
+          # Same normalisation as the restore side: the random \restrict token pair
+          # and sequence setval state differ between a source and its restore
+          # without meaning the schema changed.
+          norm() { grep -vE '^\\(un)?restrict |^SELECT pg_catalog\.setval'; }
           pg_dump --snapshot="$SNAP" --schema-only --no-owner --no-privileges | norm | sha256sum | awk '{print $1}' > "$TMP/schema.sha256"
           python3 scripts/snapshot_facts.py --snapshot "$SNAP" --out "$TMP/counts.tsv"
           head -n1 "$TMP/counts.tsv" | grep -qx $'table\tcount\tdigest' \
