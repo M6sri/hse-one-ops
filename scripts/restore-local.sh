@@ -99,8 +99,14 @@ m = json.load(open(sys.argv[1])); objdir, out, key = sys.argv[2], sys.argv[3], s
 out_root = os.path.realpath(out)
 bad, staged, seen_paths = [], 0, set()
 for o in m["objects"]:
-    name = os.path.basename(o["backup_key"])
-    local = os.path.join(objdir, name)
+    # The object keeps its path inside the backup prefix, so a downloaded tree can
+    # be used as-is; a flat directory of files still works as a fallback.
+    rel = o["backup_key"].split("/objects/", 1)[-1]
+    if rel.startswith("/") or ".." in rel.split("/"):
+        bad.append("an object path in the manifest escapes the objects directory"); continue
+    local = os.path.join(objdir, rel)
+    if not os.path.isfile(local):
+        local = os.path.join(objdir, os.path.basename(o["backup_key"]))
     if not os.path.isfile(local):
         bad.append("missing encrypted object for one entry"); continue
     if os.path.getsize(local) != o["ciphertext_bytes"]:
