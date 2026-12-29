@@ -177,7 +177,9 @@ echo "date" > "$TMPDIR_BACKUP/ts"; date -u +%Y%m%dT%H%M%SZ > "$TMPDIR_BACKUP/ts"
 pg_dump --snapshot="$SNAP" -Fc --no-owner --no-privileges | age -r "$AGE_RECIPIENT" -o "$TMPDIR_BACKUP/database.dump.age" \
   && pass "dump encrypted in the pipe" || bad "dump failed"
 sha256sum "$TMPDIR_BACKUP/database.dump.age" | awk '{print $1}' > "$TMPDIR_BACKUP/database.dump.sha256"
-grep -vE '^\(un)?restrict ' <(pg_dump --snapshot="$SNAP" --schema-only --no-owner --no-privileges) | sha256sum | awk '{print $1}' > "$TMPDIR_BACKUP/schema.sha256"
+norm_schema() { grep -vE '^\(un)?restrict |^SELECT pg_catalog\.setval'; }
+pg_dump --snapshot="$SNAP" --schema-only --no-owner --no-privileges | norm_schema > "$TMPDIR_BACKUP/schema.source.sql"
+sha256sum "$TMPDIR_BACKUP/schema.source.sql" | awk '{print $1}' > "$TMPDIR_BACKUP/schema.sha256"
 python3 scripts/snapshot_facts.py --snapshot "$SNAP" --out "$TMPDIR_BACKUP/counts.tsv" && pass "snapshot facts" || bad "snapshot facts failed"
 
 if python3 scripts/upload_objects.py --expected "$TMPDIR_BACKUP/expected.json"; then
