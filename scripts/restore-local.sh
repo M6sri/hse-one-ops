@@ -175,8 +175,9 @@ age -d -i "$KEY" "$DUMP" | pg_restore --dbname "$PGDATABASE" --no-owner --no-pri
   --exit-on-error --single-transaction
 
 echo "7/9 comparing schema, table set, counts and content digests"
-norm() { grep -vE '^\\(un)?restrict '; }
-schema="$(pg_dump --schema-only --no-owner --no-privileges | norm | sha256sum | awk '{print $1}')"
+# shellcheck source=lib/schema_norm.sh
+. "$(cd "$(dirname "$0")" && pwd)/lib/schema_norm.sh"
+schema="$(pg_dump --schema-only --no-owner --no-privileges | norm_schema | sha256sum | awk '{print $1}')"
 python3 - "$TMP/manifest.json" "$schema" <<'PY'
 import json, sys
 m = json.load(open(sys.argv[1]))
@@ -191,3 +192,4 @@ python3 scripts/verify_restored.py --manifest "$TMP/manifest.json"
 echo "9/9 done: '$RESTORE_ALLOWED_DB' on '$RESTORE_ALLOWED_HOST', objects in '$OUT'."
 echo "   No connection to the app, no connection to Vercel, nothing written to production."
 echo "   Drop the temporary database and delete '$OUT' when you have finished checking."
+
