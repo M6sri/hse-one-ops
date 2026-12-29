@@ -70,6 +70,25 @@ def record(state, key, path, source_sha, source_key):
     state["objects"][key] = {"sha256": sha256_file(path), "bytes": os.path.getsize(path),
                              "source_sha256": source_sha, "source_key": source_key}
 
+
+def probe_conditional_create(tmp):
+    """Ask the store, once, whether it really refuses to replace an object.
+
+    A single successful PUT proves nothing: some stores ignore the conditional
+    header and quietly overwrite. So the probe writes the same key twice with the
+    condition set. If the second write succeeds, the store does not support it and
+    the run records that, instead of claiming immutability it does not have.
+    """
+    probe_path = os.path.join(tmp, "probe.txt")
+    with open(probe_path, "w") as fh:
+        fh.write("conditional-create probe\n")
+    key = f"{os.environ['PREFIX']}/_probe"
+    first, status = c.put(probe_path, c.DST_BUCKET(), key, "destination", conditional=True)
+    if status == "unsupported":
+        return False
+    second, status2 = c.put(probe_path, c.DST_BUCKET(), key, "destination", conditional=True)
+    return not (status2 == "ok")
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--expected", required=True)
@@ -80,6 +99,12 @@ def main():
         c.fail("the expected object list is empty")
     state = c.load_state()
     tmp, recipient, prefix = c.TMP(), os.environ["AGE_RECIPIENT"], os.environ["PREFIX"]
+    if state.get("conditional_create") is None:
+        state["conditional_create"] = probe_conditional_create(tmp)
+        print("conditional create probe: "
+              + ("the store refused the second write, so it is supported"
+                 if state["conditional_create"] else
+                 "the store accepted the second write, so it does NOT enforce it"))
 
     dump = os.path.join(tmp, "database.dump.age")
     dump_key = f"{prefix}/database.dump.age"
