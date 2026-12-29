@@ -30,13 +30,20 @@ def main():
 
     p = psql_stream("COPY (SELECT sha256, byte_size, data_base64 FROM attachment_blobs) "
                     "TO STDOUT WITH (FORMAT csv);")
-    seen, bad, rows = set(), 0, 0
+    seen, bad, rows, store_only = set(), 0, 0, set()
     for row in csv.reader(p.stdout):
         if len(row) < 3:
             continue
         sha, size, b64 = row[0].strip(), row[1].strip(), row[2]
+        rows += 1
+        if not b64:
+            # writeBlob leaves data_base64 empty when the bytes went to the object
+            # store. That row is an index entry, not a copy: the bytes must come
+            # from the store, and the object list says so.
+            store_only.add(sha)
+            continue
         raw = base64.b64decode(b64)
-        rows += 1; seen.add(sha)
+        seen.add(sha)
         if hashlib.sha256(raw).hexdigest() != sha or (size.isdigit() and len(raw) != int(size)):
             bad += 1
     if p.wait() != 0:
@@ -45,7 +52,8 @@ def main():
         c.fail(f"{bad} database blob(s) do not match their stored sha256/byte_size")
 
     missing_db = [o["object_key"] for o in objects
-                  if (set(o["sources"]) & {"db", "logo"}) and o["sha256"] not in seen]
+                  if (set(o["sources"]) & {"db", "logo"}) and o["sha256"] not in seen
+                  and o["sha256"] not in store_only]
     if missing_db:
         c.fail(f"{len(missing_db)} object(s) are referenced but have no bytes in the database")
 
@@ -63,7 +71,8 @@ def main():
         if h.hexdigest() != o["sha256"] or (o["byte_size"] is not None and n != o["byte_size"]):
             bad_b2 += 1
 
-    print(f"database bytes verified: {rows} blob rows, {len(seen)} hashes present")
+    print(f"database bytes verified: {rows} blob rows, {len(seen)} with bytes here, "
+          f"{len(store_only)} that live on the object store")
     print(f"object store bytes verified: {checked} of {sum(1 for o in objects if 's3' in o['sources'])} objects")
     if missing_b2 or bad_b2:
         print(f"::error::{missing_b2} object(s) missing from the store, {bad_b2} with mismatched bytes")
