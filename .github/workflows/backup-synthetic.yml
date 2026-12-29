@@ -148,6 +148,12 @@ jobs:
           set -euo pipefail
           TMP="$TMPDIR_BACKUP"; ts="$(cat "$TMP/ts")"
           psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -q -c 'CREATE DATABASE restored;'
+          # Prove the whole ciphertext decrypts cleanly BEFORE anything is restored. age verifies
+          # chunk by chunk, so streaming straight into pg_restore could start writing before a
+          # damaged tail is detected. The full decrypt to /dev/null closes that window.
+          age -d -i "$TMP/identity.txt" -o /dev/null "$TMP/backup-$ts.dump.age" \
+            || { echo "::error::ciphertext failed its full decrypt check; refusing to restore"; exit 1; }
+          echo "full decrypt check passed"
           age -d -i "$TMP/identity.txt" "$TMP/backup-$ts.dump.age" \
             | pg_restore -h localhost -U postgres -d restored --no-owner --no-privileges \
                 --exit-on-error --single-transaction \
@@ -181,8 +187,16 @@ jobs:
             echo "$t source=$x restored=$y"
             test "$x" = "$y" || { echo "::error::count mismatch on $t"; exit 1; }
           done
-          s1="$(pg_dump -h localhost -U postgres -d synthetic --schema-only --no-owner --no-privileges | sha256sum)"
-          s2="$(pg_dump -h localhost -U postgres -d restored  --schema-only --no-owner --no-privileges | sha256sum)"
+          # Recent PostgreSQL clients emit a random \restrict / \unrestrict token pair in
+          # plain-text dumps, so two identical schemas hash differently. We normalise exactly
+          # those two line shapes (anchored at line start) instead of relying on --restrict-key,
+          # which only exists in newer patch releases; a real schema line never starts with
+          # a backslash-restrict token, so nothing else is hidden by this.
+          schema_hash() {
+            pg_dump -h localhost -U postgres -d "$1" --schema-only --no-owner --no-privileges \
+              | grep -vE '^\\(un)?restrict ' | sha256sum
+          }
+          s1="$(schema_hash synthetic)"; s2="$(schema_hash restored)"
           echo "schema digest source=${s1%% *} restored=${s2%% *}"
           test "$s1" = "$s2" || { echo "::error::schema digest mismatch"; exit 1; }
           echo "integrity verified"
@@ -197,18 +211,33 @@ jobs:
             echo "::error::decryption with the wrong key unexpectedly succeeded"; exit 1
           fi
           if [ -s "$TMP/plain.out" ]; then echo "::error::wrong-key attempt produced output"; exit 1; fi
-          echo "wrong-key case failed closed with no output"
+          echo "wrong-key case: rejected at the header, zero plaintext written"
 
-      - name: negative - truncated ciphertext fails closed with no plaintext
+      - name: negative - early truncation rejected with no plaintext
         run: |
           set -euo pipefail
           TMP="$TMPDIR_BACKUP"; ts="$(cat "$TMP/ts")"
           head -c 512 "$TMP/backup-$ts.dump.age" > "$TMP/truncated.age"
           if age -d -i "$TMP/identity.txt" -o "$TMP/plain2.out" "$TMP/truncated.age" 2>/dev/null; then
-            echo "::error::truncated ciphertext unexpectedly decrypted"; exit 1
+            echo "::error::early truncation unexpectedly decrypted"; exit 1
           fi
-          if [ -s "$TMP/plain2.out" ]; then echo "::error::truncated attempt produced output"; exit 1; fi
-          echo "truncated-ciphertext case failed closed with no output"
+          if [ -s "$TMP/plain2.out" ]; then echo "::error::early truncation produced output"; exit 1; fi
+          echo "early truncation: rejected before any payload chunk, zero plaintext written"
+
+      - name: negative - tail truncation must exit non-zero (scope: exit status only)
+        run: |
+          set -euo pipefail
+          TMP="$TMPDIR_BACKUP"; ts="$(cat "$TMP/ts")"
+          size="$(stat -c%s "$TMP/backup-$ts.dump.age")"
+          cut=$(( size - 64 ))
+          head -c "$cut" "$TMP/backup-$ts.dump.age" > "$TMP/tailcut.age"
+          # Scope, stated honestly: with a cut this close to the end, age may already have
+          # written earlier authenticated chunks before it detects the damage. This case only
+          # proves the decrypt exits non-zero; it does not claim zero plaintext output.
+          if age -d -i "$TMP/identity.txt" -o /dev/null "$TMP/tailcut.age" 2>/dev/null; then
+            echo "::error::tail-truncated ciphertext unexpectedly decrypted cleanly"; exit 1
+          fi
+          echo "tail truncation: decrypt exited non-zero (no zero-output claim for this case)"
 
       # ---------- cleanup, always ----------
       - name: cleanup
