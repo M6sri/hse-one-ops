@@ -1,0 +1,74 @@
+# hse-one-ops/.github/workflows/db-production.yml
+# PRODUCTION ONLY, APPROVAL GATED. The connection string lives in the `db-production` environment and
+# nowhere else. The environment is fixed in this file; no input can choose it.
+# main only. Nothing here runs on a push.
+name: db-production
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type: production'
+        required: true
+        type: string
+      mode:
+        description: 'journal (read only) or migrate'
+        required: true
+        default: 'migrate'
+        type: choice
+        options: [journal, migrate]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: db-production
+  cancel-in-progress: false
+
+jobs:
+  rehearsal:
+    runs-on: ubuntu-24.04
+    environment: db-production
+    timeout-minutes: 30
+
+    steps:
+      - name: guard - confirmation
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          [ "${CONFIRM:-}" = "production" ] || { echo "::error::type production to confirm"; exit 1; }
+
+      - name: checkout - the release helper and the app at the pinned SHA
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: checkout - the app at fc2c1ba, no credentials kept
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          repository: M6sri/hse-one
+          ref: fc2c1ba591cbdfc6e6784fbd3bcb0fc664de51ff
+          path: app
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: install - no secret is present during install
+        working-directory: app
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: release - the only step that sees the connection string
+        working-directory: app
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          EXPECTED_DB_HOST: ${{ vars.EXPECTED_DB_HOST }}
+          EXPECTED_DB_NAME: ${{ vars.EXPECTED_DB_NAME }}
+          EXPECTED_BEFORE: ${{ vars.EXPECTED_BEFORE }}
+          EXPECTED_AFTER: ${{ vars.EXPECTED_AFTER }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          node "$GITHUB_WORKSPACE/scripts/db_release.mjs"
