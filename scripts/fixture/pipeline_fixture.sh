@@ -155,9 +155,9 @@ SET TRANSACTION SNAPSHOT :'snap';
 COPY (
   -- A row with no database bytes is an index entry for a store object, not a copy.
   SELECT b.sha256, b.byte_size,
-         CASE WHEN length(b.data_base64) > 0 THEN 'db' ELSE 's3' END,
+         CASE WHEN length(b.data_base64) > 0 THEN 'db' ELSE 's3' END AS source,
          CASE WHEN length(b.data_base64) > 0 THEN NULL
-              ELSE 'blobs/' || left(b.sha256,2) || '/' || b.sha256 END
+              ELSE 'blobs/' || left(b.sha256,2) || '/' || b.sha256 END AS object_key
     FROM attachment_blobs b
   UNION ALL
   SELECT f.sha256, f.byte_size, 's3'::text, f.object_key FROM library_files f WHERE f.storage = 's3' AND f.object_key IS NOT NULL
@@ -165,9 +165,9 @@ COPY (
   SELECT b.sha256, b.byte_size, 'db'::text, NULL::text FROM library_files f JOIN attachment_blobs b ON b.id = f.blob_id WHERE f.storage <> 's3' AND f.blob_id IS NOT NULL
   UNION ALL
   SELECT o.logo_sha256, b.byte_size,
-         CASE WHEN length(b.data_base64) > 0 THEN 'logo' ELSE 's3' END,
+         CASE WHEN length(b.data_base64) > 0 THEN 'logo' ELSE 's3' END AS source,
          CASE WHEN length(b.data_base64) > 0 THEN NULL
-              ELSE 'blobs/' || left(o.logo_sha256,2) || '/' || o.logo_sha256 END
+              ELSE 'blobs/' || left(o.logo_sha256,2) || '/' || o.logo_sha256 END AS object_key
     FROM organizations o LEFT JOIN attachment_blobs b ON b.sha256 = o.logo_sha256
    WHERE o.logo_sha256 IS NOT NULL
 ) TO STDOUT WITH (FORMAT csv, HEADER true);
