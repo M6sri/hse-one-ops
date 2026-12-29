@@ -1,6 +1,6 @@
 # hse-one-ops/.github/workflows/backup-synthetic.yml
 # SYNTHETIC PIPELINE TEST ONLY.
-# - Contains no `${{ secrets }}` reference at all; it cannot hold a production credential.
+# - Contains no secrets reference of any kind; it cannot hold a production credential.
 # - Never touches a production database and gives no coverage of B2 object storage.
 # - Runs against a throwaway PostgreSQL created inside the job, then destroys it.
 name: backup-pipeline-synthetic
