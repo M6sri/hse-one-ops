@@ -268,9 +268,17 @@ jobs:
           ts="$(date -u +%Y%m%dT%H%M%SZ)"; echo "$ts" > "$TMP/ts"
           rand="$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
           echo "PREFIX=runs/${ts}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${rand}" >> "$GITHUB_ENV"
-          pg_dump --snapshot="$SNAP" -Fc --no-owner --no-privileges \
-            | age -r "$RECIPIENT" -o "$TMP/database.dump.age" \
-            || { echo "::error::dump/encrypt pipeline failed"; exit 1; }
+          set +e
+          pg_dump --snapshot="$SNAP" -Fc --no-owner --no-privileges 2> "$TMP/pgdump.err" \
+            | age -r "$RECIPIENT" -o "$TMP/database.dump.age" 2> "$TMP/age.err"
+          rc_dump="${PIPESTATUS[0]}"; rc_age="${PIPESTATUS[1]}"
+          set -e
+          if [ "$rc_dump" -ne 0 ] || [ "$rc_age" -ne 0 ]; then
+            echo "::warning::pg_dump rc=$rc_dump $(tail -2 "$TMP/pgdump.err" | tr '\n' ' ' | cut -c1-190)"
+            echo "::warning::age rc=$rc_age $(tail -2 "$TMP/age.err" | tr '\n' ' ' | cut -c1-190)"
+            echo "::error::dump/encrypt pipeline failed"
+            exit 1
+          fi
           sha256sum "$TMP/database.dump.age" | awk '{print $1}' > "$TMP/database.dump.sha256"
           echo "database dump encrypted: $(stat -c%s "$TMP/database.dump.age") bytes ciphertext"
 
