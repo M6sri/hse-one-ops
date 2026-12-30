@@ -1,4 +1,4 @@
-# temporary read-only probe: what can the source key actually do on one object
+# temporary read-only probe: compare the source key and the backup key on the same endpoint
 name: probe-source-bucket
 on:
   workflow_dispatch:
@@ -9,29 +9,33 @@ jobs:
     environment: backup-offsite
     timeout-minutes: 10
     steps:
-      - name: probe - head, get, list on one key (read-only)
+      - name: probe - both identities, read-only
         env:
           B2_SOURCE_KEY_ID: ${{ secrets.B2_SOURCE_KEY_ID }}
           B2_SOURCE_APP_KEY: ${{ secrets.B2_SOURCE_APP_KEY }}
           B2_SOURCE_BUCKET: ${{ vars.B2_SOURCE_BUCKET }}
+          B2_BACKUP_KEY_ID: ${{ secrets.B2_BACKUP_KEY_ID }}
+          B2_BACKUP_APP_KEY: ${{ secrets.B2_BACKUP_APP_KEY }}
+          B2_BACKUP_BUCKET: ${{ vars.B2_BACKUP_BUCKET }}
           B2_ENDPOINT: ${{ vars.B2_BACKUP_ENDPOINT }}
           B2_REGION: ${{ vars.B2_BACKUP_REGION }}
         run: |
           set -uo pipefail
           E="$B2_ENDPOINT"; case "$E" in http*) ;; *) E="https://$E" ;; esac
-          export AWS_ACCESS_KEY_ID="$B2_SOURCE_KEY_ID" AWS_SECRET_ACCESS_KEY="$B2_SOURCE_APP_KEY"
-          export AWS_DEFAULT_REGION="$B2_REGION" AWS_EC2_METADATA_DISABLED=true
           K="blobs/cc/cca852636fd43c003f7bb0c32853c90dcde0f0ea7ecbf00ed7e6dd9eb73a0ad3"
           one() {
             name="$1"; shift
             set +e
-            out=$(aws --endpoint-url "$E" "$@" 2>&1)
+            out=$(env AWS_ACCESS_KEY_ID="$AK" AWS_SECRET_ACCESS_KEY="$SK" AWS_DEFAULT_REGION="$B2_REGION" AWS_EC2_METADATA_DISABLED=true aws --endpoint-url "$E" "$@" 2>&1)
             rc=$?
             set -e
-            echo "::warning::$name rc=$rc $(echo "$out" | tr '\n' ' ' | cut -c1-200)"
+            echo "::warning::$name rc=$rc $(echo "$out" | tr '\n' ' ' | cut -c1-190)"
           }
-          one head s3api head-object --bucket "$B2_SOURCE_BUCKET" --key "$K"
-          one get s3api get-object --bucket "$B2_SOURCE_BUCKET" --key "$K" --range bytes=0-0 /tmp/one.bin
-          one prefix s3api list-objects-v2 --bucket "$B2_SOURCE_BUCKET" --prefix "$K" --query 'Contents[].Key' --output text
-          one all s3api list-objects-v2 --bucket "$B2_SOURCE_BUCKET" --max-items 5 --query 'Contents[].[Key,Size]' --output text
+          AK="$B2_SOURCE_KEY_ID"; SK="$B2_SOURCE_APP_KEY"
+          one src_head s3api head-object --bucket "$B2_SOURCE_BUCKET" --key "$K"
+          one src_list s3api list-objects-v2 --bucket "$B2_SOURCE_BUCKET" --max-keys 1 --query 'KeyCount' --output text
+          one src_get s3api get-object --bucket "$B2_SOURCE_BUCKET" --key "$K" --range bytes=0-0 /tmp/one.bin
+          AK="$B2_BACKUP_KEY_ID"; SK="$B2_BACKUP_APP_KEY"
+          one dst_list s3api list-objects-v2 --bucket "$B2_BACKUP_BUCKET" --max-keys 1 --query 'KeyCount' --output text
+          one dst_head_missing s3api head-object --bucket "$B2_BACKUP_BUCKET" --key "no/such/object"
           exit 0
