@@ -28,7 +28,8 @@ def read_facts(path):
 def main():
     tmp = c.TMP()
     state = c.load_state()
-    expected = json.load(open(os.path.join(tmp, "expected.json")))["objects"]
+    doc = json.load(open(os.path.join(tmp, "expected.json")))
+    expected = doc["objects"]
     facts = read_facts(os.path.join(tmp, "counts.tsv"))
     objects = []
     for o in expected:
@@ -52,6 +53,7 @@ def main():
         "schema_sha256": open(os.path.join(tmp, "schema.sha256")).read().strip(),
         "table_facts": facts,
         "objects": objects,
+        "skipped_objects": doc.get("skipped", []),
         "counts": {"objects": len(objects), "object_bytes": sum(o["byte_size"] or 0 for o in objects),
                    "tables": len(facts), "rows": sum(f["count"] for f in facts)},
         "conditional_create_supported": state["conditional_create"],
