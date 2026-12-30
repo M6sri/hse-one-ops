@@ -6,7 +6,10 @@ separate private backup bucket and cannot delete anything.
 """
 import json, os, re, subprocess, sys
 
-ENDPOINT = lambda: os.environ["B2_ENDPOINT"]
+def ENDPOINT():
+    """The S3 endpoint, with the scheme the CLI requires added when the variable omits it."""
+    v = (os.environ.get("B2_ENDPOINT") or "").strip().rstrip("/")
+    return v if v.startswith("http") else "https://" + v
 REGION = lambda: os.environ.get("B2_REGION", "us-east-005")
 SRC_BUCKET = lambda: os.environ["B2_SOURCE_BUCKET"]
 DST_BUCKET = lambda: os.environ["B2_BACKUP_BUCKET"]
