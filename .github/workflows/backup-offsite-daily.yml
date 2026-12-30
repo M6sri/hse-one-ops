@@ -32,7 +32,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  PG_CLIENT_MAJOR: '16'
+  PG_CLIENT_MAJOR: '18'
   AGE_PKG: '1.1.1-1ubuntu0.24.04.3'
   AGE_MAJOR: '1.1.1'
   AWS_CLI_VERSION: '2.44.9'
@@ -116,7 +116,11 @@ jobs:
         run: |
           set -euo pipefail
           san() { sed -E 's#([A-Za-z][A-Za-z0-9+.-]*)://[^[:space:]]*#<redacted-uri>#g'; }
+          sudo apt-get install -y -qq --no-install-recommends curl ca-certificates gnupg >/dev/null
+          curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor -o /usr/share/keyrings/pgdg.gpg
+          echo "deb [signed-by=/usr/share/keyrings/pgdg.gpg] http://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
           sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends postgresql-client-18 >/dev/null
           sudo apt-get install -y -qq --no-install-recommends "age=${AGE_PKG}" >/dev/null
           age --version | grep -qx "${AGE_MAJOR}" || { echo "::error::unexpected age version"; exit 1; }
           server="$(psql -X -Atq -c 'show server_version' 2> >(san >&2))"
