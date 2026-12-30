@@ -24,8 +24,11 @@ jobs:
           K="blobs/cc/cca852636fd43c003f7bb0c32853c90dcde0f0ea7ecbf00ed7e6dd9eb73a0ad3"
           one() {
             name="$1"; shift
-            out=$(aws --endpoint-url "$E" "$@" 2>&1); rc=$?
-            echo "::warning::$name rc=$rc $(echo "$out" | tr '\n' ' ' | cut -c1-220)"
+            set +e
+            out=$(aws --endpoint-url "$E" "$@" 2>&1)
+            rc=$?
+            set -e
+            echo "::warning::$name rc=$rc $(echo "$out" | tr '\n' ' ' | cut -c1-200)"
           }
           one head s3api head-object --bucket "$B2_SOURCE_BUCKET" --key "$K"
           one get s3api get-object --bucket "$B2_SOURCE_BUCKET" --key "$K" --range bytes=0-0 /tmp/one.bin
