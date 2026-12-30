@@ -240,6 +240,9 @@ jobs:
         env:
           B2_SOURCE_KEY_ID: ${{ secrets.B2_SOURCE_KEY_ID }}
           B2_SOURCE_APP_KEY: ${{ secrets.B2_SOURCE_APP_KEY }}
+          B2_SOURCE_BUCKET: ${{ vars.B2_SOURCE_BUCKET }}
+          B2_ENDPOINT: ${{ vars.B2_BACKUP_ENDPOINT }}
+          B2_REGION: ${{ vars.B2_BACKUP_REGION }}
         run: |
           set -euo pipefail
           f="$(find "${RUNNER_TEMP:-/tmp}" -maxdepth 5 -name expected.json 2>/dev/null | head -1)"
