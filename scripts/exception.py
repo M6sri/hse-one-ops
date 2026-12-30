@@ -41,4 +41,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print("::error::exception step failed: %s: %s"
+              % (type(exc).__name__, c.redact(str(exc))[:300]))
+        sys.exit(1)
