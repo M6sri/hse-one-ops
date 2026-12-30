@@ -236,6 +236,15 @@ jobs:
           psql -X -q -v ON_ERROR_STOP=1 -v snap="$SNAP" -f "$TMP/inventory.sql" > "$TMP/inventory.csv"
           python3 scripts/inventory.py "$TMP/inventory.csv" "$TMP/expected.json"
 
+      - name: exception - skip objects whose bytes exist nowhere (approved, printed)
+        env:
+          B2_SOURCE_KEY_ID: ${{ secrets.B2_SOURCE_KEY_ID }}
+          B2_SOURCE_APP_KEY: ${{ secrets.B2_SOURCE_APP_KEY }}
+        run: |
+          set -euo pipefail
+          f="$(find "${RUNNER_TEMP:-/tmp}" -maxdepth 5 -name expected.json 2>/dev/null | head -1)"
+          [ -n "$f" ] && [ -f "$f" ] || { echo "::error::expected.json not found for the exception step"; exit 1; }
+          python3 scripts/exception.py "$f"
       - name: verify - every required object present, bytes match, before anything is uploaded
         env:
           B2_SOURCE_KEY_ID: ${{ secrets.B2_SOURCE_KEY_ID }}
