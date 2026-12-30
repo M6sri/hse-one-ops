@@ -1,0 +1,37 @@
+# temporary read-only probe: what can the source key actually do on one object
+name: probe-source-bucket
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    environment: backup-offsite
+    timeout-minutes: 10
+    steps:
+      - name: probe - head, get, list on one key (read-only)
+        env:
+          B2_SOURCE_KEY_ID: ${{ secrets.B2_SOURCE_KEY_ID }}
+          B2_SOURCE_APP_KEY: ${{ secrets.B2_SOURCE_APP_KEY }}
+          B2_SOURCE_BUCKET: ${{ vars.B2_SOURCE_BUCKET }}
+          B2_ENDPOINT: ${{ vars.B2_BACKUP_ENDPOINT }}
+          B2_REGION: ${{ vars.B2_BACKUP_REGION }}
+        run: |
+          set -uo pipefail
+          if ! command -v aws >/dev/null 2>&1; then
+            curl -sSL https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip -o /tmp/aws.zip
+            unzip -q /tmp/aws.zip -d /tmp && /tmp/aws/install --update >/dev/null
+          fi
+          aws --version 2>&1 | sed 's/^/::notice::cli /'
+          E="$B2_ENDPOINT"; case "$E" in http*) ;; *) E="https://$E" ;; esac
+          export AWS_ACCESS_KEY_ID="$B2_SOURCE_KEY_ID" AWS_SECRET_ACCESS_KEY="$B2_SOURCE_APP_KEY"
+          export AWS_DEFAULT_REGION="$B2_REGION" AWS_EC2_METADATA_DISABLED=true
+          K="blobs/cc/cca852636fd43c003f7bb0c32853c90dcde0f0ea7ecbf00ed7e6dd9eb73a0ad3"
+          aws --endpoint-url "$E" s3api head-object --bucket "$B2_SOURCE_BUCKET" --key "$K" >/tmp/h.out 2>/tmp/h.err
+          echo "head rc=$?"; tail -1 /tmp/h.err | sed 's/^/::notice::head /'
+          aws --endpoint-url "$E" s3api get-object --bucket "$B2_SOURCE_BUCKET" --key "$K" --range bytes=0-0 /dev/null >/tmp/g.out 2>/tmp/g.err
+          echo "get rc=$?"; tail -1 /tmp/g.err | sed 's/^/::notice::get /'
+          aws --endpoint-url "$E" s3api list-objects-v2 --bucket "$B2_SOURCE_BUCKET" --prefix "$K" --query 'Contents[].Key' --output text 2>/tmp/l.err | sed 's/^/::notice::prefix /'
+          tail -1 /tmp/l.err | sed 's/^/::notice::prefixerr /'
+          aws --endpoint-url "$E" s3api list-objects-v2 --bucket "$B2_SOURCE_BUCKET" --max-items 10 --query 'Contents[].[Key,Size]' --output text 2>/tmp/la.err | sed 's/^/::notice::all /'
+          tail -1 /tmp/la.err | sed 's/^/::notice::allerr /'
